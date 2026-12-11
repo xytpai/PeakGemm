@@ -1,8 +1,0 @@
-Baseline: xytpai/PeakGemm 8c0ef886641270e5c6d1cd2a6cf159921a829247
-Device: gfx950:sramecc+:xnack-, 256 CUs, 309220868096 bytes VRAM, 163840 bytes LDS/CU
-Driver marketing name: AMD Radeon Graphics (retail SKU not independently confirmed)
-HIP logical device 0: PCI 0000:75:00.0 (rocm-smi card3)
-ROCm 7.2.4; HIP 7.2.53211; AMD clang 22.0.0git
-Compiler flags: --offload-arch=gfx950 -DROCM_TARGET=950 -O3 -std=c++20
-No clock or power-limit changes; no profiler during the recorded benchmarks.
-Date: 2026-12-11

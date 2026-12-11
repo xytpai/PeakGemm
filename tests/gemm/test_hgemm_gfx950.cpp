@@ -8,6 +8,7 @@
 #include "peak_gemm/backend/arch_gfx950.hpp"
 #include "peak_gemm/kernel/hgemm_gfx950.hpp"
 #include "peak_gemm/kernel/hgemm_hti_gfx950.hpp"
+#include "peak_gemm/kernel/hgemm_interleave_gfx950.hpp"
 
 using peak_gemm::Data;
 namespace bench = peak_gemm::bench;
@@ -39,7 +40,7 @@ struct HgemmGfx950Launch {
                 kernel::hgemm_template<scalar_t, 256, 256, 64, 4, 4, 2, 0, false, false>(
                     a, b, c, m, n, k, 1, semaphore.data(), signal.data(), bias);
             } else {
-                kernel::hgemm_hti_template<scalar_t, 256, 256, 64, 2, 4, 0, false>(a, b, c, m, n, k, bias);
+                kernel::hgemm_interleave_gpu(a, b, c, m, n, k);
             }
         } else {
             if (k % 128 != 0) {
@@ -71,6 +72,11 @@ int main() {
         {256, 256, 1024},
         {512, 256, 64},
         {512, 256, 128},
+        {512, 256, 256},
+        {512, 256, 384},
+        {512, 768, 640},
+        {768, 512, 768},
+        {1024, 768, 1152},
         {512, 512, 2048},
         {1024, 1024, 1024},
         {2048, 2048, 2048},

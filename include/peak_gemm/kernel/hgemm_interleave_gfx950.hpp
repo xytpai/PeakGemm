@@ -13,7 +13,10 @@ namespace peak_gemm::kernel {
 
 // Fixed full-tile NT kernel, opt-in: no wave-group phase staggering.
 // C[M,N] = A[M,K] * B[N,K]^T, FP32 accumulation, no bias/split-K.
-// See docs/hgemm_interleave_gfx950.md for the schedule and validation limits.
+// Fixed 256x256x64 tile, two LDS slots, 2x2 Wave64; each wave owns 128x128.
+// M/N must be multiples of 256, K >= 128 a multiple of 128; contiguous NT,
+// 16-byte aligned, uint32 byte offsets, no output/input overlap.
+// Only the selected schedule is retained: no phase/parity/tuning alternatives.
 namespace interleave_gfx950_detail {
 
 template <typename T>
@@ -164,15 +167,936 @@ public:
         // vmcnt(12) at pair end allows the next A0 to remain in flight;
         // vmcnt(8) at the following pair's existing C00 reader barrier
         // completes it before the C10 A0 prefetch. Never relax one alone.
+        // FP16 and BF16 share this fixed schedule; only the mnemonic differs.
+        // clang-format off
+#define PEAKGEMM_INTERLEAVE_RUN(MFMA_OPCODE) \
+asm volatile( \
+    "s_mov_b32 %[saved_m0], m0\n\t" \
+    "s_mov_b32 %[iter], 0\n\t" \
+    "s_mov_b32 %[off0], 0\n\t" \
+    "ds_read_b128 %[b0_0_0], %[bp0] offset:0\n\t" \
+    "ds_read_b128 %[b0_0_1], %[bp0] offset:2048\n\t" \
+    "ds_read_b128 %[b0_0_2], %[bp0] offset:4096\n\t" \
+    "ds_read_b128 %[b0_0_3], %[bp0] offset:6144\n\t" \
+    "ds_read_b128 %[b0_1_0], %[bp1] offset:0\n\t" \
+    "ds_read_b128 %[b0_1_1], %[bp1] offset:2048\n\t" \
+    "ds_read_b128 %[b0_1_2], %[bp1] offset:4096\n\t" \
+    "ds_read_b128 %[b0_1_3], %[bp1] offset:6144\n\t" \
+    "ds_read_b128 %[a0_0_0], %[ap0] offset:0\n\t" \
+    "ds_read_b128 %[a0_0_1], %[ap0] offset:2048\n\t" \
+    "ds_read_b128 %[a0_0_2], %[ap0] offset:4096\n\t" \
+    "ds_read_b128 %[a0_0_3], %[ap0] offset:6144\n\t" \
+    "ds_read_b128 %[a0_1_0], %[ap1] offset:0\n\t" \
+    "ds_read_b128 %[a0_1_1], %[ap1] offset:2048\n\t" \
+    "ds_read_b128 %[a0_1_2], %[ap1] offset:4096\n\t" \
+    "ds_read_b128 %[a0_1_3], %[ap1] offset:6144\n\t" \
+    "s_sub_u32 %[limit], %[tiles], 2\n\t" \
+    "s_cmp_eq_u32 %[limit], 0\n\t" \
+    "s_cbranch_scc1 .Ltail_%=\n\t" \
+    ".Lloop_%=:\n\t" \
+    "s_add_u32 %[off1], %[off0], 128\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    "s_mov_b32 m0, %[lda1_1_0]\n\t" \
+    "buffer_load_dwordx4 %[ga1_0], %[ar], %[off0] offen lds\n\t" \
+    "s_mov_b32 m0, %[lda1_1_1]\n\t" \
+    "buffer_load_dwordx4 %[ga1_1], %[ar], %[off0] offen lds\n\t" \
+    "s_mov_b32 m0, %[lda1_1_2]\n\t" \
+    "buffer_load_dwordx4 %[ga1_2], %[ar], %[off0] offen lds\n\t" \
+    "s_mov_b32 m0, %[lda1_1_3]\n\t" \
+    "buffer_load_dwordx4 %[ga1_3], %[ar], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_0_0], %[a0_0_0], %[b0_0_0], %[c0_0_0]\n\t" \
+    "ds_read_b128 %[b1_0_0], %[bp0] offset:16384\n\t" \
+    MFMA_OPCODE " %[c0_0_0], %[a0_1_0], %[b0_1_0], %[c0_0_0]\n\t" \
+    "ds_read_b128 %[b1_0_1], %[bp0] offset:18432\n\t" \
+    MFMA_OPCODE " %[c0_1_0], %[a0_0_1], %[b0_0_0], %[c0_1_0]\n\t" \
+    "ds_read_b128 %[b1_0_2], %[bp0] offset:20480\n\t" \
+    MFMA_OPCODE " %[c0_1_0], %[a0_1_1], %[b0_1_0], %[c0_1_0]\n\t" \
+    "ds_read_b128 %[b1_0_3], %[bp0] offset:22528\n\t" \
+    MFMA_OPCODE " %[c0_2_0], %[a0_0_2], %[b0_0_0], %[c0_2_0]\n\t" \
+    "ds_read_b128 %[b1_1_0], %[bp1] offset:16384\n\t" \
+    MFMA_OPCODE " %[c0_2_0], %[a0_1_2], %[b0_1_0], %[c0_2_0]\n\t" \
+    "ds_read_b128 %[b1_1_1], %[bp1] offset:18432\n\t" \
+    MFMA_OPCODE " %[c0_3_0], %[a0_0_3], %[b0_0_0], %[c0_3_0]\n\t" \
+    "ds_read_b128 %[b1_1_2], %[bp1] offset:20480\n\t" \
+    MFMA_OPCODE " %[c0_3_0], %[a0_1_3], %[b0_1_0], %[c0_3_0]\n\t" \
+    "ds_read_b128 %[b1_1_3], %[bp1] offset:22528\n\t" \
+    MFMA_OPCODE " %[c0_0_1], %[a0_0_0], %[b0_0_1], %[c0_0_1]\n\t" \
+    MFMA_OPCODE " %[c0_0_1], %[a0_1_0], %[b0_1_1], %[c0_0_1]\n\t" \
+    MFMA_OPCODE " %[c0_1_1], %[a0_0_1], %[b0_0_1], %[c0_1_1]\n\t" \
+    MFMA_OPCODE " %[c0_1_1], %[a0_1_1], %[b0_1_1], %[c0_1_1]\n\t" \
+    MFMA_OPCODE " %[c0_2_1], %[a0_0_2], %[b0_0_1], %[c0_2_1]\n\t" \
+    MFMA_OPCODE " %[c0_2_1], %[a0_1_2], %[b0_1_1], %[c0_2_1]\n\t" \
+    MFMA_OPCODE " %[c0_3_1], %[a0_0_3], %[b0_0_1], %[c0_3_1]\n\t" \
+    MFMA_OPCODE " %[c0_3_1], %[a0_1_3], %[b0_1_1], %[c0_3_1]\n\t" \
+    "s_waitcnt vmcnt(8) lgkmcnt(0)\n\t" \
+    "s_barrier\n\t" \
+    MFMA_OPCODE " %[c0_0_2], %[a0_0_0], %[b0_0_2], %[c0_0_2]\n\t" \
+    "s_mov_b32 m0, %[ldb0_0_0]\n\t" \
+    "buffer_load_dwordx4 %[gb0_0], %[br], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_0_2], %[a0_1_0], %[b0_1_2], %[c0_0_2]\n\t" \
+    MFMA_OPCODE " %[c0_1_2], %[a0_0_1], %[b0_0_2], %[c0_1_2]\n\t" \
+    "s_mov_b32 m0, %[ldb0_0_1]\n\t" \
+    "buffer_load_dwordx4 %[gb0_1], %[br], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_1_2], %[a0_1_1], %[b0_1_2], %[c0_1_2]\n\t" \
+    MFMA_OPCODE " %[c0_2_2], %[a0_0_2], %[b0_0_2], %[c0_2_2]\n\t" \
+    "s_mov_b32 m0, %[ldb0_0_2]\n\t" \
+    "buffer_load_dwordx4 %[gb0_2], %[br], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_2_2], %[a0_1_2], %[b0_1_2], %[c0_2_2]\n\t" \
+    MFMA_OPCODE " %[c0_3_2], %[a0_0_3], %[b0_0_2], %[c0_3_2]\n\t" \
+    "s_mov_b32 m0, %[ldb0_0_3]\n\t" \
+    "buffer_load_dwordx4 %[gb0_3], %[br], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_3_2], %[a0_1_3], %[b0_1_2], %[c0_3_2]\n\t" \
+    MFMA_OPCODE " %[c0_0_3], %[a0_0_0], %[b0_0_3], %[c0_0_3]\n\t" \
+    MFMA_OPCODE " %[c0_0_3], %[a0_1_0], %[b0_1_3], %[c0_0_3]\n\t" \
+    MFMA_OPCODE " %[c0_1_3], %[a0_0_1], %[b0_0_3], %[c0_1_3]\n\t" \
+    MFMA_OPCODE " %[c0_1_3], %[a0_1_1], %[b0_1_3], %[c0_1_3]\n\t" \
+    MFMA_OPCODE " %[c0_2_3], %[a0_0_2], %[b0_0_3], %[c0_2_3]\n\t" \
+    MFMA_OPCODE " %[c0_2_3], %[a0_1_2], %[b0_1_3], %[c0_2_3]\n\t" \
+    MFMA_OPCODE " %[c0_3_3], %[a0_0_3], %[b0_0_3], %[c0_3_3]\n\t" \
+    MFMA_OPCODE " %[c0_3_3], %[a0_1_3], %[b0_1_3], %[c0_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c1_0_0], %[a0_0_0], %[b1_0_0], %[c1_0_0]\n\t" \
+    "ds_read_b128 %[a1_0_0], %[ap0] offset:16384\n\t" \
+    MFMA_OPCODE " %[c1_0_0], %[a0_1_0], %[b1_1_0], %[c1_0_0]\n\t" \
+    "ds_read_b128 %[a1_0_1], %[ap0] offset:18432\n\t" \
+    MFMA_OPCODE " %[c1_1_0], %[a0_0_1], %[b1_0_0], %[c1_1_0]\n\t" \
+    "ds_read_b128 %[a1_0_2], %[ap0] offset:20480\n\t" \
+    MFMA_OPCODE " %[c1_1_0], %[a0_1_1], %[b1_1_0], %[c1_1_0]\n\t" \
+    "ds_read_b128 %[a1_0_3], %[ap0] offset:22528\n\t" \
+    MFMA_OPCODE " %[c1_2_0], %[a0_0_2], %[b1_0_0], %[c1_2_0]\n\t" \
+    "ds_read_b128 %[a1_1_0], %[ap1] offset:16384\n\t" \
+    MFMA_OPCODE " %[c1_2_0], %[a0_1_2], %[b1_1_0], %[c1_2_0]\n\t" \
+    "ds_read_b128 %[a1_1_1], %[ap1] offset:18432\n\t" \
+    MFMA_OPCODE " %[c1_3_0], %[a0_0_3], %[b1_0_0], %[c1_3_0]\n\t" \
+    "ds_read_b128 %[a1_1_2], %[ap1] offset:20480\n\t" \
+    MFMA_OPCODE " %[c1_3_0], %[a0_1_3], %[b1_1_0], %[c1_3_0]\n\t" \
+    "ds_read_b128 %[a1_1_3], %[ap1] offset:22528\n\t" \
+    MFMA_OPCODE " %[c1_0_1], %[a0_0_0], %[b1_0_1], %[c1_0_1]\n\t" \
+    "s_mov_b32 m0, %[lda0_0_0]\n\t" \
+    "buffer_load_dwordx4 %[ga0_0], %[ar], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c1_0_1], %[a0_1_0], %[b1_1_1], %[c1_0_1]\n\t" \
+    MFMA_OPCODE " %[c1_1_1], %[a0_0_1], %[b1_0_1], %[c1_1_1]\n\t" \
+    "s_mov_b32 m0, %[lda0_0_1]\n\t" \
+    "buffer_load_dwordx4 %[ga0_1], %[ar], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c1_1_1], %[a0_1_1], %[b1_1_1], %[c1_1_1]\n\t" \
+    MFMA_OPCODE " %[c1_2_1], %[a0_0_2], %[b1_0_1], %[c1_2_1]\n\t" \
+    "s_mov_b32 m0, %[lda0_0_2]\n\t" \
+    "buffer_load_dwordx4 %[ga0_2], %[ar], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c1_2_1], %[a0_1_2], %[b1_1_1], %[c1_2_1]\n\t" \
+    MFMA_OPCODE " %[c1_3_1], %[a0_0_3], %[b1_0_1], %[c1_3_1]\n\t" \
+    "s_mov_b32 m0, %[lda0_0_3]\n\t" \
+    "buffer_load_dwordx4 %[ga0_3], %[ar], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c1_3_1], %[a0_1_3], %[b1_1_1], %[c1_3_1]\n\t" \
+    MFMA_OPCODE " %[c1_0_2], %[a0_0_0], %[b1_0_2], %[c1_0_2]\n\t" \
+    MFMA_OPCODE " %[c1_0_2], %[a0_1_0], %[b1_1_2], %[c1_0_2]\n\t" \
+    MFMA_OPCODE " %[c1_1_2], %[a0_0_1], %[b1_0_2], %[c1_1_2]\n\t" \
+    MFMA_OPCODE " %[c1_1_2], %[a0_1_1], %[b1_1_2], %[c1_1_2]\n\t" \
+    MFMA_OPCODE " %[c1_2_2], %[a0_0_2], %[b1_0_2], %[c1_2_2]\n\t" \
+    MFMA_OPCODE " %[c1_2_2], %[a0_1_2], %[b1_1_2], %[c1_2_2]\n\t" \
+    MFMA_OPCODE " %[c1_3_2], %[a0_0_3], %[b1_0_2], %[c1_3_2]\n\t" \
+    MFMA_OPCODE " %[c1_3_2], %[a0_1_3], %[b1_1_2], %[c1_3_2]\n\t" \
+    MFMA_OPCODE " %[c1_0_3], %[a0_0_0], %[b1_0_3], %[c1_0_3]\n\t" \
+    MFMA_OPCODE " %[c1_0_3], %[a0_1_0], %[b1_1_3], %[c1_0_3]\n\t" \
+    MFMA_OPCODE " %[c1_1_3], %[a0_0_1], %[b1_0_3], %[c1_1_3]\n\t" \
+    MFMA_OPCODE " %[c1_1_3], %[a0_1_1], %[b1_1_3], %[c1_1_3]\n\t" \
+    MFMA_OPCODE " %[c1_2_3], %[a0_0_2], %[b1_0_3], %[c1_2_3]\n\t" \
+    MFMA_OPCODE " %[c1_2_3], %[a0_1_2], %[b1_1_3], %[c1_2_3]\n\t" \
+    MFMA_OPCODE " %[c1_3_3], %[a0_0_3], %[b1_0_3], %[c1_3_3]\n\t" \
+    MFMA_OPCODE " %[c1_3_3], %[a0_1_3], %[b1_1_3], %[c1_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c2_0_0], %[a1_0_0], %[b0_0_0], %[c2_0_0]\n\t" \
+    "ds_read_b128 %[a0_0_0], %[ap0] offset:32768\n\t" \
+    MFMA_OPCODE " %[c2_0_0], %[a1_1_0], %[b0_1_0], %[c2_0_0]\n\t" \
+    "ds_read_b128 %[a0_0_1], %[ap0] offset:34816\n\t" \
+    MFMA_OPCODE " %[c2_0_1], %[a1_0_0], %[b0_0_1], %[c2_0_1]\n\t" \
+    "ds_read_b128 %[a0_0_2], %[ap0] offset:36864\n\t" \
+    MFMA_OPCODE " %[c2_0_1], %[a1_1_0], %[b0_1_1], %[c2_0_1]\n\t" \
+    "ds_read_b128 %[a0_0_3], %[ap0] offset:38912\n\t" \
+    MFMA_OPCODE " %[c2_0_2], %[a1_0_0], %[b0_0_2], %[c2_0_2]\n\t" \
+    "ds_read_b128 %[a0_1_0], %[ap1] offset:32768\n\t" \
+    MFMA_OPCODE " %[c2_0_2], %[a1_1_0], %[b0_1_2], %[c2_0_2]\n\t" \
+    "ds_read_b128 %[a0_1_1], %[ap1] offset:34816\n\t" \
+    MFMA_OPCODE " %[c2_0_3], %[a1_0_0], %[b0_0_3], %[c2_0_3]\n\t" \
+    "ds_read_b128 %[a0_1_2], %[ap1] offset:36864\n\t" \
+    MFMA_OPCODE " %[c2_0_3], %[a1_1_0], %[b0_1_3], %[c2_0_3]\n\t" \
+    "ds_read_b128 %[a0_1_3], %[ap1] offset:38912\n\t" \
+    MFMA_OPCODE " %[c2_1_0], %[a1_0_1], %[b0_0_0], %[c2_1_0]\n\t" \
+    "s_mov_b32 m0, %[ldb1_0_0]\n\t" \
+    "buffer_load_dwordx4 %[gb1_0], %[br], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c2_1_0], %[a1_1_1], %[b0_1_0], %[c2_1_0]\n\t" \
+    MFMA_OPCODE " %[c2_1_1], %[a1_0_1], %[b0_0_1], %[c2_1_1]\n\t" \
+    "s_mov_b32 m0, %[ldb1_0_1]\n\t" \
+    "buffer_load_dwordx4 %[gb1_1], %[br], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c2_1_1], %[a1_1_1], %[b0_1_1], %[c2_1_1]\n\t" \
+    MFMA_OPCODE " %[c2_1_2], %[a1_0_1], %[b0_0_2], %[c2_1_2]\n\t" \
+    "s_mov_b32 m0, %[ldb1_0_2]\n\t" \
+    "buffer_load_dwordx4 %[gb1_2], %[br], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c2_1_2], %[a1_1_1], %[b0_1_2], %[c2_1_2]\n\t" \
+    MFMA_OPCODE " %[c2_1_3], %[a1_0_1], %[b0_0_3], %[c2_1_3]\n\t" \
+    "s_mov_b32 m0, %[ldb1_0_3]\n\t" \
+    "buffer_load_dwordx4 %[gb1_3], %[br], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c2_1_3], %[a1_1_1], %[b0_1_3], %[c2_1_3]\n\t" \
+    MFMA_OPCODE " %[c2_2_0], %[a1_0_2], %[b0_0_0], %[c2_2_0]\n\t" \
+    MFMA_OPCODE " %[c2_2_0], %[a1_1_2], %[b0_1_0], %[c2_2_0]\n\t" \
+    MFMA_OPCODE " %[c2_2_1], %[a1_0_2], %[b0_0_1], %[c2_2_1]\n\t" \
+    MFMA_OPCODE " %[c2_2_1], %[a1_1_2], %[b0_1_1], %[c2_2_1]\n\t" \
+    MFMA_OPCODE " %[c2_2_2], %[a1_0_2], %[b0_0_2], %[c2_2_2]\n\t" \
+    MFMA_OPCODE " %[c2_2_2], %[a1_1_2], %[b0_1_2], %[c2_2_2]\n\t" \
+    MFMA_OPCODE " %[c2_2_3], %[a1_0_2], %[b0_0_3], %[c2_2_3]\n\t" \
+    MFMA_OPCODE " %[c2_2_3], %[a1_1_2], %[b0_1_3], %[c2_2_3]\n\t" \
+    MFMA_OPCODE " %[c2_3_0], %[a1_0_3], %[b0_0_0], %[c2_3_0]\n\t" \
+    MFMA_OPCODE " %[c2_3_0], %[a1_1_3], %[b0_1_0], %[c2_3_0]\n\t" \
+    MFMA_OPCODE " %[c2_3_1], %[a1_0_3], %[b0_0_1], %[c2_3_1]\n\t" \
+    MFMA_OPCODE " %[c2_3_1], %[a1_1_3], %[b0_1_1], %[c2_3_1]\n\t" \
+    MFMA_OPCODE " %[c2_3_2], %[a1_0_3], %[b0_0_2], %[c2_3_2]\n\t" \
+    MFMA_OPCODE " %[c2_3_2], %[a1_1_3], %[b0_1_2], %[c2_3_2]\n\t" \
+    MFMA_OPCODE " %[c2_3_3], %[a1_0_3], %[b0_0_3], %[c2_3_3]\n\t" \
+    MFMA_OPCODE " %[c2_3_3], %[a1_1_3], %[b0_1_3], %[c2_3_3]\n\t" \
+    "s_waitcnt vmcnt(12) lgkmcnt(0)\n\t" \
+    "s_barrier\n\t" \
+    MFMA_OPCODE " %[c3_0_0], %[a1_0_0], %[b1_0_0], %[c3_0_0]\n\t" \
+    "ds_read_b128 %[b0_0_0], %[bp0] offset:32768\n\t" \
+    "s_mov_b32 m0, %[lda1_0_0]\n\t" \
+    "buffer_load_dwordx4 %[ga1_0], %[ar], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c3_0_0], %[a1_1_0], %[b1_1_0], %[c3_0_0]\n\t" \
+    "ds_read_b128 %[b0_0_1], %[bp0] offset:34816\n\t" \
+    MFMA_OPCODE " %[c3_0_1], %[a1_0_0], %[b1_0_1], %[c3_0_1]\n\t" \
+    "ds_read_b128 %[b0_0_2], %[bp0] offset:36864\n\t" \
+    "s_mov_b32 m0, %[lda1_0_1]\n\t" \
+    "buffer_load_dwordx4 %[ga1_1], %[ar], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c3_0_1], %[a1_1_0], %[b1_1_1], %[c3_0_1]\n\t" \
+    "ds_read_b128 %[b0_0_3], %[bp0] offset:38912\n\t" \
+    MFMA_OPCODE " %[c3_0_2], %[a1_0_0], %[b1_0_2], %[c3_0_2]\n\t" \
+    "ds_read_b128 %[b0_1_0], %[bp1] offset:32768\n\t" \
+    "s_mov_b32 m0, %[lda1_0_2]\n\t" \
+    "buffer_load_dwordx4 %[ga1_2], %[ar], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c3_0_2], %[a1_1_0], %[b1_1_2], %[c3_0_2]\n\t" \
+    "ds_read_b128 %[b0_1_1], %[bp1] offset:34816\n\t" \
+    MFMA_OPCODE " %[c3_0_3], %[a1_0_0], %[b1_0_3], %[c3_0_3]\n\t" \
+    "ds_read_b128 %[b0_1_2], %[bp1] offset:36864\n\t" \
+    "s_mov_b32 m0, %[lda1_0_3]\n\t" \
+    "buffer_load_dwordx4 %[ga1_3], %[ar], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c3_0_3], %[a1_1_0], %[b1_1_3], %[c3_0_3]\n\t" \
+    "ds_read_b128 %[b0_1_3], %[bp1] offset:38912\n\t" \
+    MFMA_OPCODE " %[c3_1_0], %[a1_0_1], %[b1_0_0], %[c3_1_0]\n\t" \
+    MFMA_OPCODE " %[c3_1_0], %[a1_1_1], %[b1_1_0], %[c3_1_0]\n\t" \
+    MFMA_OPCODE " %[c3_1_1], %[a1_0_1], %[b1_0_1], %[c3_1_1]\n\t" \
+    MFMA_OPCODE " %[c3_1_1], %[a1_1_1], %[b1_1_1], %[c3_1_1]\n\t" \
+    MFMA_OPCODE " %[c3_1_2], %[a1_0_1], %[b1_0_2], %[c3_1_2]\n\t" \
+    MFMA_OPCODE " %[c3_1_2], %[a1_1_1], %[b1_1_2], %[c3_1_2]\n\t" \
+    MFMA_OPCODE " %[c3_1_3], %[a1_0_1], %[b1_0_3], %[c3_1_3]\n\t" \
+    MFMA_OPCODE " %[c3_1_3], %[a1_1_1], %[b1_1_3], %[c3_1_3]\n\t" \
+    MFMA_OPCODE " %[c3_2_0], %[a1_0_2], %[b1_0_0], %[c3_2_0]\n\t" \
+    MFMA_OPCODE " %[c3_2_0], %[a1_1_2], %[b1_1_0], %[c3_2_0]\n\t" \
+    MFMA_OPCODE " %[c3_2_1], %[a1_0_2], %[b1_0_1], %[c3_2_1]\n\t" \
+    MFMA_OPCODE " %[c3_2_1], %[a1_1_2], %[b1_1_1], %[c3_2_1]\n\t" \
+    MFMA_OPCODE " %[c3_2_2], %[a1_0_2], %[b1_0_2], %[c3_2_2]\n\t" \
+    MFMA_OPCODE " %[c3_2_2], %[a1_1_2], %[b1_1_2], %[c3_2_2]\n\t" \
+    MFMA_OPCODE " %[c3_2_3], %[a1_0_2], %[b1_0_3], %[c3_2_3]\n\t" \
+    MFMA_OPCODE " %[c3_2_3], %[a1_1_2], %[b1_1_3], %[c3_2_3]\n\t" \
+    MFMA_OPCODE " %[c3_3_0], %[a1_0_3], %[b1_0_0], %[c3_3_0]\n\t" \
+    MFMA_OPCODE " %[c3_3_0], %[a1_1_3], %[b1_1_0], %[c3_3_0]\n\t" \
+    MFMA_OPCODE " %[c3_3_1], %[a1_0_3], %[b1_0_1], %[c3_3_1]\n\t" \
+    MFMA_OPCODE " %[c3_3_1], %[a1_1_3], %[b1_1_1], %[c3_3_1]\n\t" \
+    MFMA_OPCODE " %[c3_3_2], %[a1_0_3], %[b1_0_2], %[c3_3_2]\n\t" \
+    MFMA_OPCODE " %[c3_3_2], %[a1_1_3], %[b1_1_2], %[c3_3_2]\n\t" \
+    MFMA_OPCODE " %[c3_3_3], %[a1_0_3], %[b1_0_3], %[c3_3_3]\n\t" \
+    MFMA_OPCODE " %[c3_3_3], %[a1_1_3], %[b1_1_3], %[c3_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c0_0_0], %[a0_0_0], %[b0_0_0], %[c0_0_0]\n\t" \
+    "ds_read_b128 %[b1_0_0], %[bp0] offset:49152\n\t" \
+    MFMA_OPCODE " %[c0_0_0], %[a0_1_0], %[b0_1_0], %[c0_0_0]\n\t" \
+    "ds_read_b128 %[b1_0_1], %[bp0] offset:51200\n\t" \
+    MFMA_OPCODE " %[c0_1_0], %[a0_0_1], %[b0_0_0], %[c0_1_0]\n\t" \
+    "ds_read_b128 %[b1_0_2], %[bp0] offset:53248\n\t" \
+    MFMA_OPCODE " %[c0_1_0], %[a0_1_1], %[b0_1_0], %[c0_1_0]\n\t" \
+    "ds_read_b128 %[b1_0_3], %[bp0] offset:55296\n\t" \
+    MFMA_OPCODE " %[c0_2_0], %[a0_0_2], %[b0_0_0], %[c0_2_0]\n\t" \
+    "ds_read_b128 %[b1_1_0], %[bp1] offset:49152\n\t" \
+    MFMA_OPCODE " %[c0_2_0], %[a0_1_2], %[b0_1_0], %[c0_2_0]\n\t" \
+    "ds_read_b128 %[b1_1_1], %[bp1] offset:51200\n\t" \
+    MFMA_OPCODE " %[c0_3_0], %[a0_0_3], %[b0_0_0], %[c0_3_0]\n\t" \
+    "ds_read_b128 %[b1_1_2], %[bp1] offset:53248\n\t" \
+    MFMA_OPCODE " %[c0_3_0], %[a0_1_3], %[b0_1_0], %[c0_3_0]\n\t" \
+    "ds_read_b128 %[b1_1_3], %[bp1] offset:55296\n\t" \
+    MFMA_OPCODE " %[c0_0_1], %[a0_0_0], %[b0_0_1], %[c0_0_1]\n\t" \
+    MFMA_OPCODE " %[c0_0_1], %[a0_1_0], %[b0_1_1], %[c0_0_1]\n\t" \
+    MFMA_OPCODE " %[c0_1_1], %[a0_0_1], %[b0_0_1], %[c0_1_1]\n\t" \
+    MFMA_OPCODE " %[c0_1_1], %[a0_1_1], %[b0_1_1], %[c0_1_1]\n\t" \
+    MFMA_OPCODE " %[c0_2_1], %[a0_0_2], %[b0_0_1], %[c0_2_1]\n\t" \
+    MFMA_OPCODE " %[c0_2_1], %[a0_1_2], %[b0_1_1], %[c0_2_1]\n\t" \
+    MFMA_OPCODE " %[c0_3_1], %[a0_0_3], %[b0_0_1], %[c0_3_1]\n\t" \
+    MFMA_OPCODE " %[c0_3_1], %[a0_1_3], %[b0_1_1], %[c0_3_1]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    "s_barrier\n\t" \
+    MFMA_OPCODE " %[c0_0_2], %[a0_0_0], %[b0_0_2], %[c0_0_2]\n\t" \
+    "s_mov_b32 m0, %[ldb0_1_0]\n\t" \
+    "buffer_load_dwordx4 %[gb0_0], %[br], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_0_2], %[a0_1_0], %[b0_1_2], %[c0_0_2]\n\t" \
+    MFMA_OPCODE " %[c0_1_2], %[a0_0_1], %[b0_0_2], %[c0_1_2]\n\t" \
+    "s_mov_b32 m0, %[ldb0_1_1]\n\t" \
+    "buffer_load_dwordx4 %[gb0_1], %[br], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_1_2], %[a0_1_1], %[b0_1_2], %[c0_1_2]\n\t" \
+    MFMA_OPCODE " %[c0_2_2], %[a0_0_2], %[b0_0_2], %[c0_2_2]\n\t" \
+    "s_mov_b32 m0, %[ldb0_1_2]\n\t" \
+    "buffer_load_dwordx4 %[gb0_2], %[br], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_2_2], %[a0_1_2], %[b0_1_2], %[c0_2_2]\n\t" \
+    MFMA_OPCODE " %[c0_3_2], %[a0_0_3], %[b0_0_2], %[c0_3_2]\n\t" \
+    "s_mov_b32 m0, %[ldb0_1_3]\n\t" \
+    "buffer_load_dwordx4 %[gb0_3], %[br], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_3_2], %[a0_1_3], %[b0_1_2], %[c0_3_2]\n\t" \
+    MFMA_OPCODE " %[c0_0_3], %[a0_0_0], %[b0_0_3], %[c0_0_3]\n\t" \
+    MFMA_OPCODE " %[c0_0_3], %[a0_1_0], %[b0_1_3], %[c0_0_3]\n\t" \
+    MFMA_OPCODE " %[c0_1_3], %[a0_0_1], %[b0_0_3], %[c0_1_3]\n\t" \
+    MFMA_OPCODE " %[c0_1_3], %[a0_1_1], %[b0_1_3], %[c0_1_3]\n\t" \
+    MFMA_OPCODE " %[c0_2_3], %[a0_0_2], %[b0_0_3], %[c0_2_3]\n\t" \
+    MFMA_OPCODE " %[c0_2_3], %[a0_1_2], %[b0_1_3], %[c0_2_3]\n\t" \
+    MFMA_OPCODE " %[c0_3_3], %[a0_0_3], %[b0_0_3], %[c0_3_3]\n\t" \
+    MFMA_OPCODE " %[c0_3_3], %[a0_1_3], %[b0_1_3], %[c0_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c1_0_0], %[a0_0_0], %[b1_0_0], %[c1_0_0]\n\t" \
+    "ds_read_b128 %[a1_0_0], %[ap0] offset:49152\n\t" \
+    MFMA_OPCODE " %[c1_0_0], %[a0_1_0], %[b1_1_0], %[c1_0_0]\n\t" \
+    "ds_read_b128 %[a1_0_1], %[ap0] offset:51200\n\t" \
+    MFMA_OPCODE " %[c1_1_0], %[a0_0_1], %[b1_0_0], %[c1_1_0]\n\t" \
+    "ds_read_b128 %[a1_0_2], %[ap0] offset:53248\n\t" \
+    MFMA_OPCODE " %[c1_1_0], %[a0_1_1], %[b1_1_0], %[c1_1_0]\n\t" \
+    "ds_read_b128 %[a1_0_3], %[ap0] offset:55296\n\t" \
+    MFMA_OPCODE " %[c1_2_0], %[a0_0_2], %[b1_0_0], %[c1_2_0]\n\t" \
+    "ds_read_b128 %[a1_1_0], %[ap1] offset:49152\n\t" \
+    MFMA_OPCODE " %[c1_2_0], %[a0_1_2], %[b1_1_0], %[c1_2_0]\n\t" \
+    "ds_read_b128 %[a1_1_1], %[ap1] offset:51200\n\t" \
+    MFMA_OPCODE " %[c1_3_0], %[a0_0_3], %[b1_0_0], %[c1_3_0]\n\t" \
+    "ds_read_b128 %[a1_1_2], %[ap1] offset:53248\n\t" \
+    MFMA_OPCODE " %[c1_3_0], %[a0_1_3], %[b1_1_0], %[c1_3_0]\n\t" \
+    "ds_read_b128 %[a1_1_3], %[ap1] offset:55296\n\t" \
+    MFMA_OPCODE " %[c1_0_1], %[a0_0_0], %[b1_0_1], %[c1_0_1]\n\t" \
+    "s_mov_b32 m0, %[lda0_1_0]\n\t" \
+    "buffer_load_dwordx4 %[ga0_0], %[ar], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c1_0_1], %[a0_1_0], %[b1_1_1], %[c1_0_1]\n\t" \
+    MFMA_OPCODE " %[c1_1_1], %[a0_0_1], %[b1_0_1], %[c1_1_1]\n\t" \
+    "s_mov_b32 m0, %[lda0_1_1]\n\t" \
+    "buffer_load_dwordx4 %[ga0_1], %[ar], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c1_1_1], %[a0_1_1], %[b1_1_1], %[c1_1_1]\n\t" \
+    MFMA_OPCODE " %[c1_2_1], %[a0_0_2], %[b1_0_1], %[c1_2_1]\n\t" \
+    "s_mov_b32 m0, %[lda0_1_2]\n\t" \
+    "buffer_load_dwordx4 %[ga0_2], %[ar], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c1_2_1], %[a0_1_2], %[b1_1_1], %[c1_2_1]\n\t" \
+    MFMA_OPCODE " %[c1_3_1], %[a0_0_3], %[b1_0_1], %[c1_3_1]\n\t" \
+    "s_mov_b32 m0, %[lda0_1_3]\n\t" \
+    "buffer_load_dwordx4 %[ga0_3], %[ar], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c1_3_1], %[a0_1_3], %[b1_1_1], %[c1_3_1]\n\t" \
+    MFMA_OPCODE " %[c1_0_2], %[a0_0_0], %[b1_0_2], %[c1_0_2]\n\t" \
+    MFMA_OPCODE " %[c1_0_2], %[a0_1_0], %[b1_1_2], %[c1_0_2]\n\t" \
+    MFMA_OPCODE " %[c1_1_2], %[a0_0_1], %[b1_0_2], %[c1_1_2]\n\t" \
+    MFMA_OPCODE " %[c1_1_2], %[a0_1_1], %[b1_1_2], %[c1_1_2]\n\t" \
+    MFMA_OPCODE " %[c1_2_2], %[a0_0_2], %[b1_0_2], %[c1_2_2]\n\t" \
+    MFMA_OPCODE " %[c1_2_2], %[a0_1_2], %[b1_1_2], %[c1_2_2]\n\t" \
+    MFMA_OPCODE " %[c1_3_2], %[a0_0_3], %[b1_0_2], %[c1_3_2]\n\t" \
+    MFMA_OPCODE " %[c1_3_2], %[a0_1_3], %[b1_1_2], %[c1_3_2]\n\t" \
+    MFMA_OPCODE " %[c1_0_3], %[a0_0_0], %[b1_0_3], %[c1_0_3]\n\t" \
+    MFMA_OPCODE " %[c1_0_3], %[a0_1_0], %[b1_1_3], %[c1_0_3]\n\t" \
+    MFMA_OPCODE " %[c1_1_3], %[a0_0_1], %[b1_0_3], %[c1_1_3]\n\t" \
+    MFMA_OPCODE " %[c1_1_3], %[a0_1_1], %[b1_1_3], %[c1_1_3]\n\t" \
+    MFMA_OPCODE " %[c1_2_3], %[a0_0_2], %[b1_0_3], %[c1_2_3]\n\t" \
+    MFMA_OPCODE " %[c1_2_3], %[a0_1_2], %[b1_1_3], %[c1_2_3]\n\t" \
+    MFMA_OPCODE " %[c1_3_3], %[a0_0_3], %[b1_0_3], %[c1_3_3]\n\t" \
+    MFMA_OPCODE " %[c1_3_3], %[a0_1_3], %[b1_1_3], %[c1_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c2_0_0], %[a1_0_0], %[b0_0_0], %[c2_0_0]\n\t" \
+    MFMA_OPCODE " %[c2_0_0], %[a1_1_0], %[b0_1_0], %[c2_0_0]\n\t" \
+    MFMA_OPCODE " %[c2_0_1], %[a1_0_0], %[b0_0_1], %[c2_0_1]\n\t" \
+    MFMA_OPCODE " %[c2_0_1], %[a1_1_0], %[b0_1_1], %[c2_0_1]\n\t" \
+    MFMA_OPCODE " %[c2_0_2], %[a1_0_0], %[b0_0_2], %[c2_0_2]\n\t" \
+    MFMA_OPCODE " %[c2_0_2], %[a1_1_0], %[b0_1_2], %[c2_0_2]\n\t" \
+    MFMA_OPCODE " %[c2_0_3], %[a1_0_0], %[b0_0_3], %[c2_0_3]\n\t" \
+    MFMA_OPCODE " %[c2_0_3], %[a1_1_0], %[b0_1_3], %[c2_0_3]\n\t" \
+    MFMA_OPCODE " %[c2_1_0], %[a1_0_1], %[b0_0_0], %[c2_1_0]\n\t" \
+    "s_mov_b32 m0, %[ldb1_1_0]\n\t" \
+    "buffer_load_dwordx4 %[gb1_0], %[br], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c2_1_0], %[a1_1_1], %[b0_1_0], %[c2_1_0]\n\t" \
+    MFMA_OPCODE " %[c2_1_1], %[a1_0_1], %[b0_0_1], %[c2_1_1]\n\t" \
+    "s_mov_b32 m0, %[ldb1_1_1]\n\t" \
+    "buffer_load_dwordx4 %[gb1_1], %[br], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c2_1_1], %[a1_1_1], %[b0_1_1], %[c2_1_1]\n\t" \
+    MFMA_OPCODE " %[c2_1_2], %[a1_0_1], %[b0_0_2], %[c2_1_2]\n\t" \
+    "s_mov_b32 m0, %[ldb1_1_2]\n\t" \
+    "buffer_load_dwordx4 %[gb1_2], %[br], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c2_1_2], %[a1_1_1], %[b0_1_2], %[c2_1_2]\n\t" \
+    MFMA_OPCODE " %[c2_1_3], %[a1_0_1], %[b0_0_3], %[c2_1_3]\n\t" \
+    "s_mov_b32 m0, %[ldb1_1_3]\n\t" \
+    "buffer_load_dwordx4 %[gb1_3], %[br], %[off1] offen lds\n\t" \
+    MFMA_OPCODE " %[c2_1_3], %[a1_1_1], %[b0_1_3], %[c2_1_3]\n\t" \
+    MFMA_OPCODE " %[c2_2_0], %[a1_0_2], %[b0_0_0], %[c2_2_0]\n\t" \
+    MFMA_OPCODE " %[c2_2_0], %[a1_1_2], %[b0_1_0], %[c2_2_0]\n\t" \
+    MFMA_OPCODE " %[c2_2_1], %[a1_0_2], %[b0_0_1], %[c2_2_1]\n\t" \
+    MFMA_OPCODE " %[c2_2_1], %[a1_1_2], %[b0_1_1], %[c2_2_1]\n\t" \
+    MFMA_OPCODE " %[c2_2_2], %[a1_0_2], %[b0_0_2], %[c2_2_2]\n\t" \
+    MFMA_OPCODE " %[c2_2_2], %[a1_1_2], %[b0_1_2], %[c2_2_2]\n\t" \
+    MFMA_OPCODE " %[c2_2_3], %[a1_0_2], %[b0_0_3], %[c2_2_3]\n\t" \
+    MFMA_OPCODE " %[c2_2_3], %[a1_1_2], %[b0_1_3], %[c2_2_3]\n\t" \
+    MFMA_OPCODE " %[c2_3_0], %[a1_0_3], %[b0_0_0], %[c2_3_0]\n\t" \
+    MFMA_OPCODE " %[c2_3_0], %[a1_1_3], %[b0_1_0], %[c2_3_0]\n\t" \
+    MFMA_OPCODE " %[c2_3_1], %[a1_0_3], %[b0_0_1], %[c2_3_1]\n\t" \
+    MFMA_OPCODE " %[c2_3_1], %[a1_1_3], %[b0_1_1], %[c2_3_1]\n\t" \
+    MFMA_OPCODE " %[c2_3_2], %[a1_0_3], %[b0_0_2], %[c2_3_2]\n\t" \
+    MFMA_OPCODE " %[c2_3_2], %[a1_1_3], %[b0_1_2], %[c2_3_2]\n\t" \
+    MFMA_OPCODE " %[c2_3_3], %[a1_0_3], %[b0_0_3], %[c2_3_3]\n\t" \
+    MFMA_OPCODE " %[c2_3_3], %[a1_1_3], %[b0_1_3], %[c2_3_3]\n\t" \
+    "s_waitcnt vmcnt(12) lgkmcnt(0)\n\t" \
+    "s_barrier\n\t" \
+    MFMA_OPCODE " %[c3_0_0], %[a1_0_0], %[b1_0_0], %[c3_0_0]\n\t" \
+    "ds_read_b128 %[b0_0_0], %[bp0] offset:0\n\t" \
+    MFMA_OPCODE " %[c3_0_0], %[a1_1_0], %[b1_1_0], %[c3_0_0]\n\t" \
+    "ds_read_b128 %[b0_0_1], %[bp0] offset:2048\n\t" \
+    MFMA_OPCODE " %[c3_0_1], %[a1_0_0], %[b1_0_1], %[c3_0_1]\n\t" \
+    "ds_read_b128 %[b0_0_2], %[bp0] offset:4096\n\t" \
+    MFMA_OPCODE " %[c3_0_1], %[a1_1_0], %[b1_1_1], %[c3_0_1]\n\t" \
+    "ds_read_b128 %[b0_0_3], %[bp0] offset:6144\n\t" \
+    MFMA_OPCODE " %[c3_0_2], %[a1_0_0], %[b1_0_2], %[c3_0_2]\n\t" \
+    "ds_read_b128 %[b0_1_0], %[bp1] offset:0\n\t" \
+    MFMA_OPCODE " %[c3_0_2], %[a1_1_0], %[b1_1_2], %[c3_0_2]\n\t" \
+    "ds_read_b128 %[b0_1_1], %[bp1] offset:2048\n\t" \
+    MFMA_OPCODE " %[c3_0_3], %[a1_0_0], %[b1_0_3], %[c3_0_3]\n\t" \
+    "ds_read_b128 %[b0_1_2], %[bp1] offset:4096\n\t" \
+    MFMA_OPCODE " %[c3_0_3], %[a1_1_0], %[b1_1_3], %[c3_0_3]\n\t" \
+    "ds_read_b128 %[b0_1_3], %[bp1] offset:6144\n\t" \
+    MFMA_OPCODE " %[c3_1_0], %[a1_0_1], %[b1_0_0], %[c3_1_0]\n\t" \
+    "ds_read_b128 %[a0_0_0], %[ap0] offset:0\n\t" \
+    MFMA_OPCODE " %[c3_1_0], %[a1_1_1], %[b1_1_0], %[c3_1_0]\n\t" \
+    "ds_read_b128 %[a0_0_1], %[ap0] offset:2048\n\t" \
+    MFMA_OPCODE " %[c3_1_1], %[a1_0_1], %[b1_0_1], %[c3_1_1]\n\t" \
+    "ds_read_b128 %[a0_0_2], %[ap0] offset:4096\n\t" \
+    MFMA_OPCODE " %[c3_1_1], %[a1_1_1], %[b1_1_1], %[c3_1_1]\n\t" \
+    "ds_read_b128 %[a0_0_3], %[ap0] offset:6144\n\t" \
+    MFMA_OPCODE " %[c3_1_2], %[a1_0_1], %[b1_0_2], %[c3_1_2]\n\t" \
+    "ds_read_b128 %[a0_1_0], %[ap1] offset:0\n\t" \
+    MFMA_OPCODE " %[c3_1_2], %[a1_1_1], %[b1_1_2], %[c3_1_2]\n\t" \
+    "ds_read_b128 %[a0_1_1], %[ap1] offset:2048\n\t" \
+    MFMA_OPCODE " %[c3_1_3], %[a1_0_1], %[b1_0_3], %[c3_1_3]\n\t" \
+    "ds_read_b128 %[a0_1_2], %[ap1] offset:4096\n\t" \
+    MFMA_OPCODE " %[c3_1_3], %[a1_1_1], %[b1_1_3], %[c3_1_3]\n\t" \
+    "ds_read_b128 %[a0_1_3], %[ap1] offset:6144\n\t" \
+    MFMA_OPCODE " %[c3_2_0], %[a1_0_2], %[b1_0_0], %[c3_2_0]\n\t" \
+    MFMA_OPCODE " %[c3_2_0], %[a1_1_2], %[b1_1_0], %[c3_2_0]\n\t" \
+    MFMA_OPCODE " %[c3_2_1], %[a1_0_2], %[b1_0_1], %[c3_2_1]\n\t" \
+    MFMA_OPCODE " %[c3_2_1], %[a1_1_2], %[b1_1_1], %[c3_2_1]\n\t" \
+    MFMA_OPCODE " %[c3_2_2], %[a1_0_2], %[b1_0_2], %[c3_2_2]\n\t" \
+    MFMA_OPCODE " %[c3_2_2], %[a1_1_2], %[b1_1_2], %[c3_2_2]\n\t" \
+    MFMA_OPCODE " %[c3_2_3], %[a1_0_2], %[b1_0_3], %[c3_2_3]\n\t" \
+    MFMA_OPCODE " %[c3_2_3], %[a1_1_2], %[b1_1_3], %[c3_2_3]\n\t" \
+    MFMA_OPCODE " %[c3_3_0], %[a1_0_3], %[b1_0_0], %[c3_3_0]\n\t" \
+    MFMA_OPCODE " %[c3_3_0], %[a1_1_3], %[b1_1_0], %[c3_3_0]\n\t" \
+    MFMA_OPCODE " %[c3_3_1], %[a1_0_3], %[b1_0_1], %[c3_3_1]\n\t" \
+    MFMA_OPCODE " %[c3_3_1], %[a1_1_3], %[b1_1_1], %[c3_3_1]\n\t" \
+    MFMA_OPCODE " %[c3_3_2], %[a1_0_3], %[b1_0_2], %[c3_3_2]\n\t" \
+    MFMA_OPCODE " %[c3_3_2], %[a1_1_3], %[b1_1_2], %[c3_3_2]\n\t" \
+    MFMA_OPCODE " %[c3_3_3], %[a1_0_3], %[b1_0_3], %[c3_3_3]\n\t" \
+    MFMA_OPCODE " %[c3_3_3], %[a1_1_3], %[b1_1_3], %[c3_3_3]\n\t" \
+    "s_add_u32 %[iter], %[iter], 2\n\t" \
+    "s_add_u32 %[off0], %[off0], 256\n\t" \
+    "s_cmp_lt_u32 %[iter], %[limit]\n\t" \
+    "s_cbranch_scc1 .Lloop_%=\n\t" \
+    ".Ltail_%=:\n\t" \
+    "s_add_u32 %[off1], %[off0], 128\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    "s_mov_b32 m0, %[lda1_1_0]\n\t" \
+    "buffer_load_dwordx4 %[ga1_0], %[ar], %[off0] offen lds\n\t" \
+    "s_mov_b32 m0, %[lda1_1_1]\n\t" \
+    "buffer_load_dwordx4 %[ga1_1], %[ar], %[off0] offen lds\n\t" \
+    "s_mov_b32 m0, %[lda1_1_2]\n\t" \
+    "buffer_load_dwordx4 %[ga1_2], %[ar], %[off0] offen lds\n\t" \
+    "s_mov_b32 m0, %[lda1_1_3]\n\t" \
+    "buffer_load_dwordx4 %[ga1_3], %[ar], %[off0] offen lds\n\t" \
+    MFMA_OPCODE " %[c0_0_0], %[a0_0_0], %[b0_0_0], %[c0_0_0]\n\t" \
+    "ds_read_b128 %[b1_0_0], %[bp0] offset:16384\n\t" \
+    MFMA_OPCODE " %[c0_0_0], %[a0_1_0], %[b0_1_0], %[c0_0_0]\n\t" \
+    "ds_read_b128 %[b1_0_1], %[bp0] offset:18432\n\t" \
+    MFMA_OPCODE " %[c0_1_0], %[a0_0_1], %[b0_0_0], %[c0_1_0]\n\t" \
+    "ds_read_b128 %[b1_0_2], %[bp0] offset:20480\n\t" \
+    MFMA_OPCODE " %[c0_1_0], %[a0_1_1], %[b0_1_0], %[c0_1_0]\n\t" \
+    "ds_read_b128 %[b1_0_3], %[bp0] offset:22528\n\t" \
+    MFMA_OPCODE " %[c0_2_0], %[a0_0_2], %[b0_0_0], %[c0_2_0]\n\t" \
+    "ds_read_b128 %[b1_1_0], %[bp1] offset:16384\n\t" \
+    MFMA_OPCODE " %[c0_2_0], %[a0_1_2], %[b0_1_0], %[c0_2_0]\n\t" \
+    "ds_read_b128 %[b1_1_1], %[bp1] offset:18432\n\t" \
+    MFMA_OPCODE " %[c0_3_0], %[a0_0_3], %[b0_0_0], %[c0_3_0]\n\t" \
+    "ds_read_b128 %[b1_1_2], %[bp1] offset:20480\n\t" \
+    MFMA_OPCODE " %[c0_3_0], %[a0_1_3], %[b0_1_0], %[c0_3_0]\n\t" \
+    "ds_read_b128 %[b1_1_3], %[bp1] offset:22528\n\t" \
+    MFMA_OPCODE " %[c0_0_1], %[a0_0_0], %[b0_0_1], %[c0_0_1]\n\t" \
+    MFMA_OPCODE " %[c0_0_1], %[a0_1_0], %[b0_1_1], %[c0_0_1]\n\t" \
+    MFMA_OPCODE " %[c0_1_1], %[a0_0_1], %[b0_0_1], %[c0_1_1]\n\t" \
+    MFMA_OPCODE " %[c0_1_1], %[a0_1_1], %[b0_1_1], %[c0_1_1]\n\t" \
+    MFMA_OPCODE " %[c0_2_1], %[a0_0_2], %[b0_0_1], %[c0_2_1]\n\t" \
+    MFMA_OPCODE " %[c0_2_1], %[a0_1_2], %[b0_1_1], %[c0_2_1]\n\t" \
+    MFMA_OPCODE " %[c0_3_1], %[a0_0_3], %[b0_0_1], %[c0_3_1]\n\t" \
+    MFMA_OPCODE " %[c0_3_1], %[a0_1_3], %[b0_1_1], %[c0_3_1]\n\t" \
+    "s_waitcnt vmcnt(8) lgkmcnt(0)\n\t" \
+    "s_barrier\n\t" \
+    MFMA_OPCODE " %[c0_0_2], %[a0_0_0], %[b0_0_2], %[c0_0_2]\n\t" \
+    MFMA_OPCODE " %[c0_0_2], %[a0_1_0], %[b0_1_2], %[c0_0_2]\n\t" \
+    MFMA_OPCODE " %[c0_1_2], %[a0_0_1], %[b0_0_2], %[c0_1_2]\n\t" \
+    MFMA_OPCODE " %[c0_1_2], %[a0_1_1], %[b0_1_2], %[c0_1_2]\n\t" \
+    MFMA_OPCODE " %[c0_2_2], %[a0_0_2], %[b0_0_2], %[c0_2_2]\n\t" \
+    MFMA_OPCODE " %[c0_2_2], %[a0_1_2], %[b0_1_2], %[c0_2_2]\n\t" \
+    MFMA_OPCODE " %[c0_3_2], %[a0_0_3], %[b0_0_2], %[c0_3_2]\n\t" \
+    MFMA_OPCODE " %[c0_3_2], %[a0_1_3], %[b0_1_2], %[c0_3_2]\n\t" \
+    MFMA_OPCODE " %[c0_0_3], %[a0_0_0], %[b0_0_3], %[c0_0_3]\n\t" \
+    MFMA_OPCODE " %[c0_0_3], %[a0_1_0], %[b0_1_3], %[c0_0_3]\n\t" \
+    MFMA_OPCODE " %[c0_1_3], %[a0_0_1], %[b0_0_3], %[c0_1_3]\n\t" \
+    MFMA_OPCODE " %[c0_1_3], %[a0_1_1], %[b0_1_3], %[c0_1_3]\n\t" \
+    MFMA_OPCODE " %[c0_2_3], %[a0_0_2], %[b0_0_3], %[c0_2_3]\n\t" \
+    MFMA_OPCODE " %[c0_2_3], %[a0_1_2], %[b0_1_3], %[c0_2_3]\n\t" \
+    MFMA_OPCODE " %[c0_3_3], %[a0_0_3], %[b0_0_3], %[c0_3_3]\n\t" \
+    MFMA_OPCODE " %[c0_3_3], %[a0_1_3], %[b0_1_3], %[c0_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c1_0_0], %[a0_0_0], %[b1_0_0], %[c1_0_0]\n\t" \
+    "ds_read_b128 %[a1_0_0], %[ap0] offset:16384\n\t" \
+    MFMA_OPCODE " %[c1_0_0], %[a0_1_0], %[b1_1_0], %[c1_0_0]\n\t" \
+    "ds_read_b128 %[a1_0_1], %[ap0] offset:18432\n\t" \
+    MFMA_OPCODE " %[c1_1_0], %[a0_0_1], %[b1_0_0], %[c1_1_0]\n\t" \
+    "ds_read_b128 %[a1_0_2], %[ap0] offset:20480\n\t" \
+    MFMA_OPCODE " %[c1_1_0], %[a0_1_1], %[b1_1_0], %[c1_1_0]\n\t" \
+    "ds_read_b128 %[a1_0_3], %[ap0] offset:22528\n\t" \
+    MFMA_OPCODE " %[c1_2_0], %[a0_0_2], %[b1_0_0], %[c1_2_0]\n\t" \
+    "ds_read_b128 %[a1_1_0], %[ap1] offset:16384\n\t" \
+    MFMA_OPCODE " %[c1_2_0], %[a0_1_2], %[b1_1_0], %[c1_2_0]\n\t" \
+    "ds_read_b128 %[a1_1_1], %[ap1] offset:18432\n\t" \
+    MFMA_OPCODE " %[c1_3_0], %[a0_0_3], %[b1_0_0], %[c1_3_0]\n\t" \
+    "ds_read_b128 %[a1_1_2], %[ap1] offset:20480\n\t" \
+    MFMA_OPCODE " %[c1_3_0], %[a0_1_3], %[b1_1_0], %[c1_3_0]\n\t" \
+    "ds_read_b128 %[a1_1_3], %[ap1] offset:22528\n\t" \
+    MFMA_OPCODE " %[c1_0_1], %[a0_0_0], %[b1_0_1], %[c1_0_1]\n\t" \
+    MFMA_OPCODE " %[c1_0_1], %[a0_1_0], %[b1_1_1], %[c1_0_1]\n\t" \
+    MFMA_OPCODE " %[c1_1_1], %[a0_0_1], %[b1_0_1], %[c1_1_1]\n\t" \
+    MFMA_OPCODE " %[c1_1_1], %[a0_1_1], %[b1_1_1], %[c1_1_1]\n\t" \
+    MFMA_OPCODE " %[c1_2_1], %[a0_0_2], %[b1_0_1], %[c1_2_1]\n\t" \
+    MFMA_OPCODE " %[c1_2_1], %[a0_1_2], %[b1_1_1], %[c1_2_1]\n\t" \
+    MFMA_OPCODE " %[c1_3_1], %[a0_0_3], %[b1_0_1], %[c1_3_1]\n\t" \
+    MFMA_OPCODE " %[c1_3_1], %[a0_1_3], %[b1_1_1], %[c1_3_1]\n\t" \
+    MFMA_OPCODE " %[c1_0_2], %[a0_0_0], %[b1_0_2], %[c1_0_2]\n\t" \
+    MFMA_OPCODE " %[c1_0_2], %[a0_1_0], %[b1_1_2], %[c1_0_2]\n\t" \
+    MFMA_OPCODE " %[c1_1_2], %[a0_0_1], %[b1_0_2], %[c1_1_2]\n\t" \
+    MFMA_OPCODE " %[c1_1_2], %[a0_1_1], %[b1_1_2], %[c1_1_2]\n\t" \
+    MFMA_OPCODE " %[c1_2_2], %[a0_0_2], %[b1_0_2], %[c1_2_2]\n\t" \
+    MFMA_OPCODE " %[c1_2_2], %[a0_1_2], %[b1_1_2], %[c1_2_2]\n\t" \
+    MFMA_OPCODE " %[c1_3_2], %[a0_0_3], %[b1_0_2], %[c1_3_2]\n\t" \
+    MFMA_OPCODE " %[c1_3_2], %[a0_1_3], %[b1_1_2], %[c1_3_2]\n\t" \
+    MFMA_OPCODE " %[c1_0_3], %[a0_0_0], %[b1_0_3], %[c1_0_3]\n\t" \
+    MFMA_OPCODE " %[c1_0_3], %[a0_1_0], %[b1_1_3], %[c1_0_3]\n\t" \
+    MFMA_OPCODE " %[c1_1_3], %[a0_0_1], %[b1_0_3], %[c1_1_3]\n\t" \
+    MFMA_OPCODE " %[c1_1_3], %[a0_1_1], %[b1_1_3], %[c1_1_3]\n\t" \
+    MFMA_OPCODE " %[c1_2_3], %[a0_0_2], %[b1_0_3], %[c1_2_3]\n\t" \
+    MFMA_OPCODE " %[c1_2_3], %[a0_1_2], %[b1_1_3], %[c1_2_3]\n\t" \
+    MFMA_OPCODE " %[c1_3_3], %[a0_0_3], %[b1_0_3], %[c1_3_3]\n\t" \
+    MFMA_OPCODE " %[c1_3_3], %[a0_1_3], %[b1_1_3], %[c1_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c2_0_0], %[a1_0_0], %[b0_0_0], %[c2_0_0]\n\t" \
+    "ds_read_b128 %[a0_0_0], %[ap0] offset:32768\n\t" \
+    MFMA_OPCODE " %[c2_0_0], %[a1_1_0], %[b0_1_0], %[c2_0_0]\n\t" \
+    "ds_read_b128 %[a0_0_1], %[ap0] offset:34816\n\t" \
+    MFMA_OPCODE " %[c2_0_1], %[a1_0_0], %[b0_0_1], %[c2_0_1]\n\t" \
+    "ds_read_b128 %[a0_0_2], %[ap0] offset:36864\n\t" \
+    MFMA_OPCODE " %[c2_0_1], %[a1_1_0], %[b0_1_1], %[c2_0_1]\n\t" \
+    "ds_read_b128 %[a0_0_3], %[ap0] offset:38912\n\t" \
+    MFMA_OPCODE " %[c2_0_2], %[a1_0_0], %[b0_0_2], %[c2_0_2]\n\t" \
+    "ds_read_b128 %[a0_1_0], %[ap1] offset:32768\n\t" \
+    MFMA_OPCODE " %[c2_0_2], %[a1_1_0], %[b0_1_2], %[c2_0_2]\n\t" \
+    "ds_read_b128 %[a0_1_1], %[ap1] offset:34816\n\t" \
+    MFMA_OPCODE " %[c2_0_3], %[a1_0_0], %[b0_0_3], %[c2_0_3]\n\t" \
+    "ds_read_b128 %[a0_1_2], %[ap1] offset:36864\n\t" \
+    MFMA_OPCODE " %[c2_0_3], %[a1_1_0], %[b0_1_3], %[c2_0_3]\n\t" \
+    "ds_read_b128 %[a0_1_3], %[ap1] offset:38912\n\t" \
+    MFMA_OPCODE " %[c2_1_0], %[a1_0_1], %[b0_0_0], %[c2_1_0]\n\t" \
+    MFMA_OPCODE " %[c2_1_0], %[a1_1_1], %[b0_1_0], %[c2_1_0]\n\t" \
+    MFMA_OPCODE " %[c2_1_1], %[a1_0_1], %[b0_0_1], %[c2_1_1]\n\t" \
+    MFMA_OPCODE " %[c2_1_1], %[a1_1_1], %[b0_1_1], %[c2_1_1]\n\t" \
+    MFMA_OPCODE " %[c2_1_2], %[a1_0_1], %[b0_0_2], %[c2_1_2]\n\t" \
+    MFMA_OPCODE " %[c2_1_2], %[a1_1_1], %[b0_1_2], %[c2_1_2]\n\t" \
+    MFMA_OPCODE " %[c2_1_3], %[a1_0_1], %[b0_0_3], %[c2_1_3]\n\t" \
+    MFMA_OPCODE " %[c2_1_3], %[a1_1_1], %[b0_1_3], %[c2_1_3]\n\t" \
+    MFMA_OPCODE " %[c2_2_0], %[a1_0_2], %[b0_0_0], %[c2_2_0]\n\t" \
+    MFMA_OPCODE " %[c2_2_0], %[a1_1_2], %[b0_1_0], %[c2_2_0]\n\t" \
+    MFMA_OPCODE " %[c2_2_1], %[a1_0_2], %[b0_0_1], %[c2_2_1]\n\t" \
+    MFMA_OPCODE " %[c2_2_1], %[a1_1_2], %[b0_1_1], %[c2_2_1]\n\t" \
+    MFMA_OPCODE " %[c2_2_2], %[a1_0_2], %[b0_0_2], %[c2_2_2]\n\t" \
+    MFMA_OPCODE " %[c2_2_2], %[a1_1_2], %[b0_1_2], %[c2_2_2]\n\t" \
+    MFMA_OPCODE " %[c2_2_3], %[a1_0_2], %[b0_0_3], %[c2_2_3]\n\t" \
+    MFMA_OPCODE " %[c2_2_3], %[a1_1_2], %[b0_1_3], %[c2_2_3]\n\t" \
+    MFMA_OPCODE " %[c2_3_0], %[a1_0_3], %[b0_0_0], %[c2_3_0]\n\t" \
+    MFMA_OPCODE " %[c2_3_0], %[a1_1_3], %[b0_1_0], %[c2_3_0]\n\t" \
+    MFMA_OPCODE " %[c2_3_1], %[a1_0_3], %[b0_0_1], %[c2_3_1]\n\t" \
+    MFMA_OPCODE " %[c2_3_1], %[a1_1_3], %[b0_1_1], %[c2_3_1]\n\t" \
+    MFMA_OPCODE " %[c2_3_2], %[a1_0_3], %[b0_0_2], %[c2_3_2]\n\t" \
+    MFMA_OPCODE " %[c2_3_2], %[a1_1_3], %[b0_1_2], %[c2_3_2]\n\t" \
+    MFMA_OPCODE " %[c2_3_3], %[a1_0_3], %[b0_0_3], %[c2_3_3]\n\t" \
+    MFMA_OPCODE " %[c2_3_3], %[a1_1_3], %[b0_1_3], %[c2_3_3]\n\t" \
+    "s_waitcnt vmcnt(0) lgkmcnt(0)\n\t" \
+    "s_barrier\n\t" \
+    MFMA_OPCODE " %[c3_0_0], %[a1_0_0], %[b1_0_0], %[c3_0_0]\n\t" \
+    "ds_read_b128 %[b0_0_0], %[bp0] offset:32768\n\t" \
+    MFMA_OPCODE " %[c3_0_0], %[a1_1_0], %[b1_1_0], %[c3_0_0]\n\t" \
+    "ds_read_b128 %[b0_0_1], %[bp0] offset:34816\n\t" \
+    MFMA_OPCODE " %[c3_0_1], %[a1_0_0], %[b1_0_1], %[c3_0_1]\n\t" \
+    "ds_read_b128 %[b0_0_2], %[bp0] offset:36864\n\t" \
+    MFMA_OPCODE " %[c3_0_1], %[a1_1_0], %[b1_1_1], %[c3_0_1]\n\t" \
+    "ds_read_b128 %[b0_0_3], %[bp0] offset:38912\n\t" \
+    MFMA_OPCODE " %[c3_0_2], %[a1_0_0], %[b1_0_2], %[c3_0_2]\n\t" \
+    "ds_read_b128 %[b0_1_0], %[bp1] offset:32768\n\t" \
+    MFMA_OPCODE " %[c3_0_2], %[a1_1_0], %[b1_1_2], %[c3_0_2]\n\t" \
+    "ds_read_b128 %[b0_1_1], %[bp1] offset:34816\n\t" \
+    MFMA_OPCODE " %[c3_0_3], %[a1_0_0], %[b1_0_3], %[c3_0_3]\n\t" \
+    "ds_read_b128 %[b0_1_2], %[bp1] offset:36864\n\t" \
+    MFMA_OPCODE " %[c3_0_3], %[a1_1_0], %[b1_1_3], %[c3_0_3]\n\t" \
+    "ds_read_b128 %[b0_1_3], %[bp1] offset:38912\n\t" \
+    MFMA_OPCODE " %[c3_1_0], %[a1_0_1], %[b1_0_0], %[c3_1_0]\n\t" \
+    MFMA_OPCODE " %[c3_1_0], %[a1_1_1], %[b1_1_0], %[c3_1_0]\n\t" \
+    MFMA_OPCODE " %[c3_1_1], %[a1_0_1], %[b1_0_1], %[c3_1_1]\n\t" \
+    MFMA_OPCODE " %[c3_1_1], %[a1_1_1], %[b1_1_1], %[c3_1_1]\n\t" \
+    MFMA_OPCODE " %[c3_1_2], %[a1_0_1], %[b1_0_2], %[c3_1_2]\n\t" \
+    MFMA_OPCODE " %[c3_1_2], %[a1_1_1], %[b1_1_2], %[c3_1_2]\n\t" \
+    MFMA_OPCODE " %[c3_1_3], %[a1_0_1], %[b1_0_3], %[c3_1_3]\n\t" \
+    MFMA_OPCODE " %[c3_1_3], %[a1_1_1], %[b1_1_3], %[c3_1_3]\n\t" \
+    MFMA_OPCODE " %[c3_2_0], %[a1_0_2], %[b1_0_0], %[c3_2_0]\n\t" \
+    MFMA_OPCODE " %[c3_2_0], %[a1_1_2], %[b1_1_0], %[c3_2_0]\n\t" \
+    MFMA_OPCODE " %[c3_2_1], %[a1_0_2], %[b1_0_1], %[c3_2_1]\n\t" \
+    MFMA_OPCODE " %[c3_2_1], %[a1_1_2], %[b1_1_1], %[c3_2_1]\n\t" \
+    MFMA_OPCODE " %[c3_2_2], %[a1_0_2], %[b1_0_2], %[c3_2_2]\n\t" \
+    MFMA_OPCODE " %[c3_2_2], %[a1_1_2], %[b1_1_2], %[c3_2_2]\n\t" \
+    MFMA_OPCODE " %[c3_2_3], %[a1_0_2], %[b1_0_3], %[c3_2_3]\n\t" \
+    MFMA_OPCODE " %[c3_2_3], %[a1_1_2], %[b1_1_3], %[c3_2_3]\n\t" \
+    MFMA_OPCODE " %[c3_3_0], %[a1_0_3], %[b1_0_0], %[c3_3_0]\n\t" \
+    MFMA_OPCODE " %[c3_3_0], %[a1_1_3], %[b1_1_0], %[c3_3_0]\n\t" \
+    MFMA_OPCODE " %[c3_3_1], %[a1_0_3], %[b1_0_1], %[c3_3_1]\n\t" \
+    MFMA_OPCODE " %[c3_3_1], %[a1_1_3], %[b1_1_1], %[c3_3_1]\n\t" \
+    MFMA_OPCODE " %[c3_3_2], %[a1_0_3], %[b1_0_2], %[c3_3_2]\n\t" \
+    MFMA_OPCODE " %[c3_3_2], %[a1_1_3], %[b1_1_2], %[c3_3_2]\n\t" \
+    MFMA_OPCODE " %[c3_3_3], %[a1_0_3], %[b1_0_3], %[c3_3_3]\n\t" \
+    MFMA_OPCODE " %[c3_3_3], %[a1_1_3], %[b1_1_3], %[c3_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c0_0_0], %[a0_0_0], %[b0_0_0], %[c0_0_0]\n\t" \
+    "ds_read_b128 %[b1_0_0], %[bp0] offset:49152\n\t" \
+    MFMA_OPCODE " %[c0_0_0], %[a0_1_0], %[b0_1_0], %[c0_0_0]\n\t" \
+    "ds_read_b128 %[b1_0_1], %[bp0] offset:51200\n\t" \
+    MFMA_OPCODE " %[c0_1_0], %[a0_0_1], %[b0_0_0], %[c0_1_0]\n\t" \
+    "ds_read_b128 %[b1_0_2], %[bp0] offset:53248\n\t" \
+    MFMA_OPCODE " %[c0_1_0], %[a0_1_1], %[b0_1_0], %[c0_1_0]\n\t" \
+    "ds_read_b128 %[b1_0_3], %[bp0] offset:55296\n\t" \
+    MFMA_OPCODE " %[c0_2_0], %[a0_0_2], %[b0_0_0], %[c0_2_0]\n\t" \
+    "ds_read_b128 %[b1_1_0], %[bp1] offset:49152\n\t" \
+    MFMA_OPCODE " %[c0_2_0], %[a0_1_2], %[b0_1_0], %[c0_2_0]\n\t" \
+    "ds_read_b128 %[b1_1_1], %[bp1] offset:51200\n\t" \
+    MFMA_OPCODE " %[c0_3_0], %[a0_0_3], %[b0_0_0], %[c0_3_0]\n\t" \
+    "ds_read_b128 %[b1_1_2], %[bp1] offset:53248\n\t" \
+    MFMA_OPCODE " %[c0_3_0], %[a0_1_3], %[b0_1_0], %[c0_3_0]\n\t" \
+    "ds_read_b128 %[b1_1_3], %[bp1] offset:55296\n\t" \
+    MFMA_OPCODE " %[c0_0_1], %[a0_0_0], %[b0_0_1], %[c0_0_1]\n\t" \
+    MFMA_OPCODE " %[c0_0_1], %[a0_1_0], %[b0_1_1], %[c0_0_1]\n\t" \
+    MFMA_OPCODE " %[c0_1_1], %[a0_0_1], %[b0_0_1], %[c0_1_1]\n\t" \
+    MFMA_OPCODE " %[c0_1_1], %[a0_1_1], %[b0_1_1], %[c0_1_1]\n\t" \
+    MFMA_OPCODE " %[c0_2_1], %[a0_0_2], %[b0_0_1], %[c0_2_1]\n\t" \
+    MFMA_OPCODE " %[c0_2_1], %[a0_1_2], %[b0_1_1], %[c0_2_1]\n\t" \
+    MFMA_OPCODE " %[c0_3_1], %[a0_0_3], %[b0_0_1], %[c0_3_1]\n\t" \
+    MFMA_OPCODE " %[c0_3_1], %[a0_1_3], %[b0_1_1], %[c0_3_1]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    "s_barrier\n\t" \
+    MFMA_OPCODE " %[c0_0_2], %[a0_0_0], %[b0_0_2], %[c0_0_2]\n\t" \
+    MFMA_OPCODE " %[c0_0_2], %[a0_1_0], %[b0_1_2], %[c0_0_2]\n\t" \
+    MFMA_OPCODE " %[c0_1_2], %[a0_0_1], %[b0_0_2], %[c0_1_2]\n\t" \
+    MFMA_OPCODE " %[c0_1_2], %[a0_1_1], %[b0_1_2], %[c0_1_2]\n\t" \
+    MFMA_OPCODE " %[c0_2_2], %[a0_0_2], %[b0_0_2], %[c0_2_2]\n\t" \
+    MFMA_OPCODE " %[c0_2_2], %[a0_1_2], %[b0_1_2], %[c0_2_2]\n\t" \
+    MFMA_OPCODE " %[c0_3_2], %[a0_0_3], %[b0_0_2], %[c0_3_2]\n\t" \
+    MFMA_OPCODE " %[c0_3_2], %[a0_1_3], %[b0_1_2], %[c0_3_2]\n\t" \
+    MFMA_OPCODE " %[c0_0_3], %[a0_0_0], %[b0_0_3], %[c0_0_3]\n\t" \
+    MFMA_OPCODE " %[c0_0_3], %[a0_1_0], %[b0_1_3], %[c0_0_3]\n\t" \
+    MFMA_OPCODE " %[c0_1_3], %[a0_0_1], %[b0_0_3], %[c0_1_3]\n\t" \
+    MFMA_OPCODE " %[c0_1_3], %[a0_1_1], %[b0_1_3], %[c0_1_3]\n\t" \
+    MFMA_OPCODE " %[c0_2_3], %[a0_0_2], %[b0_0_3], %[c0_2_3]\n\t" \
+    MFMA_OPCODE " %[c0_2_3], %[a0_1_2], %[b0_1_3], %[c0_2_3]\n\t" \
+    MFMA_OPCODE " %[c0_3_3], %[a0_0_3], %[b0_0_3], %[c0_3_3]\n\t" \
+    MFMA_OPCODE " %[c0_3_3], %[a0_1_3], %[b0_1_3], %[c0_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c1_0_0], %[a0_0_0], %[b1_0_0], %[c1_0_0]\n\t" \
+    "ds_read_b128 %[a1_0_0], %[ap0] offset:49152\n\t" \
+    MFMA_OPCODE " %[c1_0_0], %[a0_1_0], %[b1_1_0], %[c1_0_0]\n\t" \
+    "ds_read_b128 %[a1_0_1], %[ap0] offset:51200\n\t" \
+    MFMA_OPCODE " %[c1_1_0], %[a0_0_1], %[b1_0_0], %[c1_1_0]\n\t" \
+    "ds_read_b128 %[a1_0_2], %[ap0] offset:53248\n\t" \
+    MFMA_OPCODE " %[c1_1_0], %[a0_1_1], %[b1_1_0], %[c1_1_0]\n\t" \
+    "ds_read_b128 %[a1_0_3], %[ap0] offset:55296\n\t" \
+    MFMA_OPCODE " %[c1_2_0], %[a0_0_2], %[b1_0_0], %[c1_2_0]\n\t" \
+    "ds_read_b128 %[a1_1_0], %[ap1] offset:49152\n\t" \
+    MFMA_OPCODE " %[c1_2_0], %[a0_1_2], %[b1_1_0], %[c1_2_0]\n\t" \
+    "ds_read_b128 %[a1_1_1], %[ap1] offset:51200\n\t" \
+    MFMA_OPCODE " %[c1_3_0], %[a0_0_3], %[b1_0_0], %[c1_3_0]\n\t" \
+    "ds_read_b128 %[a1_1_2], %[ap1] offset:53248\n\t" \
+    MFMA_OPCODE " %[c1_3_0], %[a0_1_3], %[b1_1_0], %[c1_3_0]\n\t" \
+    "ds_read_b128 %[a1_1_3], %[ap1] offset:55296\n\t" \
+    MFMA_OPCODE " %[c1_0_1], %[a0_0_0], %[b1_0_1], %[c1_0_1]\n\t" \
+    MFMA_OPCODE " %[c1_0_1], %[a0_1_0], %[b1_1_1], %[c1_0_1]\n\t" \
+    MFMA_OPCODE " %[c1_1_1], %[a0_0_1], %[b1_0_1], %[c1_1_1]\n\t" \
+    MFMA_OPCODE " %[c1_1_1], %[a0_1_1], %[b1_1_1], %[c1_1_1]\n\t" \
+    MFMA_OPCODE " %[c1_2_1], %[a0_0_2], %[b1_0_1], %[c1_2_1]\n\t" \
+    MFMA_OPCODE " %[c1_2_1], %[a0_1_2], %[b1_1_1], %[c1_2_1]\n\t" \
+    MFMA_OPCODE " %[c1_3_1], %[a0_0_3], %[b1_0_1], %[c1_3_1]\n\t" \
+    MFMA_OPCODE " %[c1_3_1], %[a0_1_3], %[b1_1_1], %[c1_3_1]\n\t" \
+    MFMA_OPCODE " %[c1_0_2], %[a0_0_0], %[b1_0_2], %[c1_0_2]\n\t" \
+    MFMA_OPCODE " %[c1_0_2], %[a0_1_0], %[b1_1_2], %[c1_0_2]\n\t" \
+    MFMA_OPCODE " %[c1_1_2], %[a0_0_1], %[b1_0_2], %[c1_1_2]\n\t" \
+    MFMA_OPCODE " %[c1_1_2], %[a0_1_1], %[b1_1_2], %[c1_1_2]\n\t" \
+    MFMA_OPCODE " %[c1_2_2], %[a0_0_2], %[b1_0_2], %[c1_2_2]\n\t" \
+    MFMA_OPCODE " %[c1_2_2], %[a0_1_2], %[b1_1_2], %[c1_2_2]\n\t" \
+    MFMA_OPCODE " %[c1_3_2], %[a0_0_3], %[b1_0_2], %[c1_3_2]\n\t" \
+    MFMA_OPCODE " %[c1_3_2], %[a0_1_3], %[b1_1_2], %[c1_3_2]\n\t" \
+    MFMA_OPCODE " %[c1_0_3], %[a0_0_0], %[b1_0_3], %[c1_0_3]\n\t" \
+    MFMA_OPCODE " %[c1_0_3], %[a0_1_0], %[b1_1_3], %[c1_0_3]\n\t" \
+    MFMA_OPCODE " %[c1_1_3], %[a0_0_1], %[b1_0_3], %[c1_1_3]\n\t" \
+    MFMA_OPCODE " %[c1_1_3], %[a0_1_1], %[b1_1_3], %[c1_1_3]\n\t" \
+    MFMA_OPCODE " %[c1_2_3], %[a0_0_2], %[b1_0_3], %[c1_2_3]\n\t" \
+    MFMA_OPCODE " %[c1_2_3], %[a0_1_2], %[b1_1_3], %[c1_2_3]\n\t" \
+    MFMA_OPCODE " %[c1_3_3], %[a0_0_3], %[b1_0_3], %[c1_3_3]\n\t" \
+    MFMA_OPCODE " %[c1_3_3], %[a0_1_3], %[b1_1_3], %[c1_3_3]\n\t" \
+    "s_waitcnt lgkmcnt(0)\n\t" \
+    MFMA_OPCODE " %[c2_0_0], %[a1_0_0], %[b0_0_0], %[c2_0_0]\n\t" \
+    MFMA_OPCODE " %[c2_0_0], %[a1_1_0], %[b0_1_0], %[c2_0_0]\n\t" \
+    MFMA_OPCODE " %[c2_0_1], %[a1_0_0], %[b0_0_1], %[c2_0_1]\n\t" \
+    MFMA_OPCODE " %[c2_0_1], %[a1_1_0], %[b0_1_1], %[c2_0_1]\n\t" \
+    MFMA_OPCODE " %[c2_0_2], %[a1_0_0], %[b0_0_2], %[c2_0_2]\n\t" \
+    MFMA_OPCODE " %[c2_0_2], %[a1_1_0], %[b0_1_2], %[c2_0_2]\n\t" \
+    MFMA_OPCODE " %[c2_0_3], %[a1_0_0], %[b0_0_3], %[c2_0_3]\n\t" \
+    MFMA_OPCODE " %[c2_0_3], %[a1_1_0], %[b0_1_3], %[c2_0_3]\n\t" \
+    MFMA_OPCODE " %[c2_1_0], %[a1_0_1], %[b0_0_0], %[c2_1_0]\n\t" \
+    MFMA_OPCODE " %[c2_1_0], %[a1_1_1], %[b0_1_0], %[c2_1_0]\n\t" \
+    MFMA_OPCODE " %[c2_1_1], %[a1_0_1], %[b0_0_1], %[c2_1_1]\n\t" \
+    MFMA_OPCODE " %[c2_1_1], %[a1_1_1], %[b0_1_1], %[c2_1_1]\n\t" \
+    MFMA_OPCODE " %[c2_1_2], %[a1_0_1], %[b0_0_2], %[c2_1_2]\n\t" \
+    MFMA_OPCODE " %[c2_1_2], %[a1_1_1], %[b0_1_2], %[c2_1_2]\n\t" \
+    MFMA_OPCODE " %[c2_1_3], %[a1_0_1], %[b0_0_3], %[c2_1_3]\n\t" \
+    MFMA_OPCODE " %[c2_1_3], %[a1_1_1], %[b0_1_3], %[c2_1_3]\n\t" \
+    MFMA_OPCODE " %[c2_2_0], %[a1_0_2], %[b0_0_0], %[c2_2_0]\n\t" \
+    MFMA_OPCODE " %[c2_2_0], %[a1_1_2], %[b0_1_0], %[c2_2_0]\n\t" \
+    MFMA_OPCODE " %[c2_2_1], %[a1_0_2], %[b0_0_1], %[c2_2_1]\n\t" \
+    MFMA_OPCODE " %[c2_2_1], %[a1_1_2], %[b0_1_1], %[c2_2_1]\n\t" \
+    MFMA_OPCODE " %[c2_2_2], %[a1_0_2], %[b0_0_2], %[c2_2_2]\n\t" \
+    MFMA_OPCODE " %[c2_2_2], %[a1_1_2], %[b0_1_2], %[c2_2_2]\n\t" \
+    MFMA_OPCODE " %[c2_2_3], %[a1_0_2], %[b0_0_3], %[c2_2_3]\n\t" \
+    MFMA_OPCODE " %[c2_2_3], %[a1_1_2], %[b0_1_3], %[c2_2_3]\n\t" \
+    MFMA_OPCODE " %[c2_3_0], %[a1_0_3], %[b0_0_0], %[c2_3_0]\n\t" \
+    MFMA_OPCODE " %[c2_3_0], %[a1_1_3], %[b0_1_0], %[c2_3_0]\n\t" \
+    MFMA_OPCODE " %[c2_3_1], %[a1_0_3], %[b0_0_1], %[c2_3_1]\n\t" \
+    MFMA_OPCODE " %[c2_3_1], %[a1_1_3], %[b0_1_1], %[c2_3_1]\n\t" \
+    MFMA_OPCODE " %[c2_3_2], %[a1_0_3], %[b0_0_2], %[c2_3_2]\n\t" \
+    MFMA_OPCODE " %[c2_3_2], %[a1_1_3], %[b0_1_2], %[c2_3_2]\n\t" \
+    MFMA_OPCODE " %[c2_3_3], %[a1_0_3], %[b0_0_3], %[c2_3_3]\n\t" \
+    MFMA_OPCODE " %[c2_3_3], %[a1_1_3], %[b0_1_3], %[c2_3_3]\n\t" \
+    "s_waitcnt vmcnt(0) lgkmcnt(0)\n\t" \
+    "s_barrier\n\t" \
+    MFMA_OPCODE " %[c3_0_0], %[a1_0_0], %[b1_0_0], %[c3_0_0]\n\t" \
+    MFMA_OPCODE " %[c3_0_0], %[a1_1_0], %[b1_1_0], %[c3_0_0]\n\t" \
+    MFMA_OPCODE " %[c3_0_1], %[a1_0_0], %[b1_0_1], %[c3_0_1]\n\t" \
+    MFMA_OPCODE " %[c3_0_1], %[a1_1_0], %[b1_1_1], %[c3_0_1]\n\t" \
+    MFMA_OPCODE " %[c3_0_2], %[a1_0_0], %[b1_0_2], %[c3_0_2]\n\t" \
+    MFMA_OPCODE " %[c3_0_2], %[a1_1_0], %[b1_1_2], %[c3_0_2]\n\t" \
+    MFMA_OPCODE " %[c3_0_3], %[a1_0_0], %[b1_0_3], %[c3_0_3]\n\t" \
+    MFMA_OPCODE " %[c3_0_3], %[a1_1_0], %[b1_1_3], %[c3_0_3]\n\t" \
+    MFMA_OPCODE " %[c3_1_0], %[a1_0_1], %[b1_0_0], %[c3_1_0]\n\t" \
+    MFMA_OPCODE " %[c3_1_0], %[a1_1_1], %[b1_1_0], %[c3_1_0]\n\t" \
+    MFMA_OPCODE " %[c3_1_1], %[a1_0_1], %[b1_0_1], %[c3_1_1]\n\t" \
+    MFMA_OPCODE " %[c3_1_1], %[a1_1_1], %[b1_1_1], %[c3_1_1]\n\t" \
+    MFMA_OPCODE " %[c3_1_2], %[a1_0_1], %[b1_0_2], %[c3_1_2]\n\t" \
+    MFMA_OPCODE " %[c3_1_2], %[a1_1_1], %[b1_1_2], %[c3_1_2]\n\t" \
+    MFMA_OPCODE " %[c3_1_3], %[a1_0_1], %[b1_0_3], %[c3_1_3]\n\t" \
+    MFMA_OPCODE " %[c3_1_3], %[a1_1_1], %[b1_1_3], %[c3_1_3]\n\t" \
+    MFMA_OPCODE " %[c3_2_0], %[a1_0_2], %[b1_0_0], %[c3_2_0]\n\t" \
+    MFMA_OPCODE " %[c3_2_0], %[a1_1_2], %[b1_1_0], %[c3_2_0]\n\t" \
+    MFMA_OPCODE " %[c3_2_1], %[a1_0_2], %[b1_0_1], %[c3_2_1]\n\t" \
+    MFMA_OPCODE " %[c3_2_1], %[a1_1_2], %[b1_1_1], %[c3_2_1]\n\t" \
+    MFMA_OPCODE " %[c3_2_2], %[a1_0_2], %[b1_0_2], %[c3_2_2]\n\t" \
+    MFMA_OPCODE " %[c3_2_2], %[a1_1_2], %[b1_1_2], %[c3_2_2]\n\t" \
+    MFMA_OPCODE " %[c3_2_3], %[a1_0_2], %[b1_0_3], %[c3_2_3]\n\t" \
+    MFMA_OPCODE " %[c3_2_3], %[a1_1_2], %[b1_1_3], %[c3_2_3]\n\t" \
+    MFMA_OPCODE " %[c3_3_0], %[a1_0_3], %[b1_0_0], %[c3_3_0]\n\t" \
+    MFMA_OPCODE " %[c3_3_0], %[a1_1_3], %[b1_1_0], %[c3_3_0]\n\t" \
+    MFMA_OPCODE " %[c3_3_1], %[a1_0_3], %[b1_0_1], %[c3_3_1]\n\t" \
+    MFMA_OPCODE " %[c3_3_1], %[a1_1_3], %[b1_1_1], %[c3_3_1]\n\t" \
+    MFMA_OPCODE " %[c3_3_2], %[a1_0_3], %[b1_0_2], %[c3_3_2]\n\t" \
+    MFMA_OPCODE " %[c3_3_2], %[a1_1_3], %[b1_1_2], %[c3_3_2]\n\t" \
+    MFMA_OPCODE " %[c3_3_3], %[a1_0_3], %[b1_0_3], %[c3_3_3]\n\t" \
+    MFMA_OPCODE " %[c3_3_3], %[a1_1_3], %[b1_1_3], %[c3_3_3]\n\t" \
+    "s_add_u32 %[iter], %[iter], 2\n\t" \
+    "s_add_u32 %[off0], %[off0], 256\n\t" \
+    "s_waitcnt vmcnt(0) lgkmcnt(0)\n\t" \
+    "s_nop 15\n\t" \
+    "s_nop 15\n\t" \
+    "s_mov_b32 m0, %[saved_m0]\n\t" \
+    : [c0_0_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][0][0])), \
+      [c0_0_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][0][1])), \
+      [c0_0_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][0][2])), \
+      [c0_0_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][0][3])), \
+      [c0_1_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][1][0])), \
+      [c0_1_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][1][1])), \
+      [c0_1_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][1][2])), \
+      [c0_1_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][1][3])), \
+      [c0_2_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][2][0])), \
+      [c0_2_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][2][1])), \
+      [c0_2_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][2][2])), \
+      [c0_2_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][2][3])), \
+      [c0_3_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][3][0])), \
+      [c0_3_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][3][1])), \
+      [c0_3_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][3][2])), \
+      [c0_3_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][0][3][3])), \
+      [c1_0_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][0][0])), \
+      [c1_0_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][0][1])), \
+      [c1_0_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][0][2])), \
+      [c1_0_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][0][3])), \
+      [c1_1_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][1][0])), \
+      [c1_1_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][1][1])), \
+      [c1_1_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][1][2])), \
+      [c1_1_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][1][3])), \
+      [c1_2_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][2][0])), \
+      [c1_2_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][2][1])), \
+      [c1_2_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][2][2])), \
+      [c1_2_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][2][3])), \
+      [c1_3_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][3][0])), \
+      [c1_3_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][3][1])), \
+      [c1_3_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][3][2])), \
+      [c1_3_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[0][1][3][3])), \
+      [c2_0_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][0][0])), \
+      [c2_0_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][0][1])), \
+      [c2_0_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][0][2])), \
+      [c2_0_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][0][3])), \
+      [c2_1_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][1][0])), \
+      [c2_1_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][1][1])), \
+      [c2_1_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][1][2])), \
+      [c2_1_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][1][3])), \
+      [c2_2_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][2][0])), \
+      [c2_2_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][2][1])), \
+      [c2_2_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][2][2])), \
+      [c2_2_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][2][3])), \
+      [c2_3_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][3][0])), \
+      [c2_3_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][3][1])), \
+      [c2_3_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][3][2])), \
+      [c2_3_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][0][3][3])), \
+      [c3_0_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][0][0])), \
+      [c3_0_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][0][1])), \
+      [c3_0_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][0][2])), \
+      [c3_0_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][0][3])), \
+      [c3_1_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][1][0])), \
+      [c3_1_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][1][1])), \
+      [c3_1_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][1][2])), \
+      [c3_1_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][1][3])), \
+      [c3_2_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][2][0])), \
+      [c3_2_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][2][1])), \
+      [c3_2_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][2][2])), \
+      [c3_2_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][2][3])), \
+      [c3_3_0] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][3][0])), \
+      [c3_3_1] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][3][1])), \
+      [c3_3_2] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][3][2])), \
+      [c3_3_3] "+a" (*reinterpret_cast<backend::floatx4_t*>(&output_[1][1][3][3])), \
+      [a0_0_0] "=&v" (af[0][0][0]), \
+      [a0_0_1] "=&v" (af[0][0][1]), \
+      [a0_0_2] "=&v" (af[0][0][2]), \
+      [a0_0_3] "=&v" (af[0][0][3]), \
+      [a0_1_0] "=&v" (af[0][1][0]), \
+      [a0_1_1] "=&v" (af[0][1][1]), \
+      [a0_1_2] "=&v" (af[0][1][2]), \
+      [a0_1_3] "=&v" (af[0][1][3]), \
+      [a1_0_0] "=&v" (af[1][0][0]), \
+      [a1_0_1] "=&v" (af[1][0][1]), \
+      [a1_0_2] "=&v" (af[1][0][2]), \
+      [a1_0_3] "=&v" (af[1][0][3]), \
+      [a1_1_0] "=&v" (af[1][1][0]), \
+      [a1_1_1] "=&v" (af[1][1][1]), \
+      [a1_1_2] "=&v" (af[1][1][2]), \
+      [a1_1_3] "=&v" (af[1][1][3]), \
+      [b0_0_0] "=&v" (bf[0][0][0]), \
+      [b0_0_1] "=&v" (bf[0][0][1]), \
+      [b0_0_2] "=&v" (bf[0][0][2]), \
+      [b0_0_3] "=&v" (bf[0][0][3]), \
+      [b0_1_0] "=&v" (bf[0][1][0]), \
+      [b0_1_1] "=&v" (bf[0][1][1]), \
+      [b0_1_2] "=&v" (bf[0][1][2]), \
+      [b0_1_3] "=&v" (bf[0][1][3]), \
+      [b1_0_0] "=&v" (bf[1][0][0]), \
+      [b1_0_1] "=&v" (bf[1][0][1]), \
+      [b1_0_2] "=&v" (bf[1][0][2]), \
+      [b1_0_3] "=&v" (bf[1][0][3]), \
+      [b1_1_0] "=&v" (bf[1][1][0]), \
+      [b1_1_1] "=&v" (bf[1][1][1]), \
+      [b1_1_2] "=&v" (bf[1][1][2]), \
+      [b1_1_3] "=&v" (bf[1][1][3]), \
+      [iter] "=&s" (iter), \
+      [off0] "=&s" (off0), \
+      [saved_m0] "=&s" (saved_m0), \
+      [limit] "=&s" (limit), \
+      [ap0] "+v" (ap[0]), \
+      [ap1] "+v" (ap[1]), \
+      [bp0] "+v" (bp[0]), \
+      [bp1] "+v" (bp[1]), \
+      [off1] "=&s" (off1) \
+    : [ar] "s" (ar), \
+      [br] "s" (br), \
+      [lds] "s" (lds), \
+      [tiles] "s" (tiles), \
+      [last] "s" (last), \
+      [ga0_0] "v" (ga[0][0]), \
+      [ga0_1] "v" (ga[0][1]), \
+      [ga0_2] "v" (ga[0][2]), \
+      [ga0_3] "v" (ga[0][3]), \
+      [ga1_0] "v" (ga[1][0]), \
+      [ga1_1] "v" (ga[1][1]), \
+      [ga1_2] "v" (ga[1][2]), \
+      [ga1_3] "v" (ga[1][3]), \
+      [gb0_0] "v" (gb[0][0]), \
+      [gb0_1] "v" (gb[0][1]), \
+      [gb0_2] "v" (gb[0][2]), \
+      [gb0_3] "v" (gb[0][3]), \
+      [gb1_0] "v" (gb[1][0]), \
+      [gb1_1] "v" (gb[1][1]), \
+      [gb1_2] "v" (gb[1][2]), \
+      [gb1_3] "v" (gb[1][3]), \
+      [lda0_0_0] "s" (lda[0][0][0]), \
+      [lda0_0_1] "s" (lda[0][0][1]), \
+      [lda0_0_2] "s" (lda[0][0][2]), \
+      [lda0_0_3] "s" (lda[0][0][3]), \
+      [lda0_1_0] "s" (lda[0][1][0]), \
+      [lda0_1_1] "s" (lda[0][1][1]), \
+      [lda0_1_2] "s" (lda[0][1][2]), \
+      [lda0_1_3] "s" (lda[0][1][3]), \
+      [lda1_0_0] "s" (lda[1][0][0]), \
+      [lda1_0_1] "s" (lda[1][0][1]), \
+      [lda1_0_2] "s" (lda[1][0][2]), \
+      [lda1_0_3] "s" (lda[1][0][3]), \
+      [lda1_1_0] "s" (lda[1][1][0]), \
+      [lda1_1_1] "s" (lda[1][1][1]), \
+      [lda1_1_2] "s" (lda[1][1][2]), \
+      [lda1_1_3] "s" (lda[1][1][3]), \
+      [ldb0_0_0] "s" (ldb[0][0][0]), \
+      [ldb0_0_1] "s" (ldb[0][0][1]), \
+      [ldb0_0_2] "s" (ldb[0][0][2]), \
+      [ldb0_0_3] "s" (ldb[0][0][3]), \
+      [ldb0_1_0] "s" (ldb[0][1][0]), \
+      [ldb0_1_1] "s" (ldb[0][1][1]), \
+      [ldb0_1_2] "s" (ldb[0][1][2]), \
+      [ldb0_1_3] "s" (ldb[0][1][3]), \
+      [ldb1_0_0] "s" (ldb[1][0][0]), \
+      [ldb1_0_1] "s" (ldb[1][0][1]), \
+      [ldb1_0_2] "s" (ldb[1][0][2]), \
+      [ldb1_0_3] "s" (ldb[1][0][3]), \
+      [ldb1_1_0] "s" (ldb[1][1][0]), \
+      [ldb1_1_1] "s" (ldb[1][1][1]), \
+      [ldb1_1_2] "s" (ldb[1][1][2]), \
+      [ldb1_1_3] "s" (ldb[1][1][3]) \
+    : "scc", "memory");
+        // clang-format on
         if constexpr (std::is_same_v<scalar_t, __half>) {
-#define PEAKGEMM_INTERLEAVE_MFMA "v_mfma_f32_16x16x32_f16"
-#include "peak_gemm/kernel/detail/hgemm_interleave_gfx950.inc"
-#undef PEAKGEMM_INTERLEAVE_MFMA
+            PEAKGEMM_INTERLEAVE_RUN("v_mfma_f32_16x16x32_f16")
         } else {
-#define PEAKGEMM_INTERLEAVE_MFMA "v_mfma_f32_16x16x32_bf16"
-#include "peak_gemm/kernel/detail/hgemm_interleave_gfx950.inc"
-#undef PEAKGEMM_INTERLEAVE_MFMA
+            PEAKGEMM_INTERLEAVE_RUN("v_mfma_f32_16x16x32_bf16")
         }
+#undef PEAKGEMM_INTERLEAVE_RUN
     }
 
     PEAKGEMM_DEVICE_INLINE void store_direct(scalar_t *c, uint32_t bm, uint32_t bn, uint32_t N) {
@@ -224,7 +1148,10 @@ interleave_kernel(T *c, const T *a, const T *b, uint32_t M, uint32_t N, uint32_t
     // Seven half-tiles x four buffer instructions: slot0 A0/A1/B0/B1,
     // then slot1 B0/A0/B1. vmcnt(4) also completes slot1 A0/B0.
     // The eighth half (slot1 A1) is deliberately issued inside run().
-    // See the two-pair producer/reader ledger in docs/hgemm_interleave_gfx950.md.
+    // At pair end vmcnt(12) completes next slot0, leaving slot1 B0/A0/B1
+    // in flight. Next pair issues A1, then vmcnt(8) at the existing C00
+    // reader barrier completes B0/A0 before the C10 prefetch. Keep these
+    // waits together; all waves execute the same barrier generations.
     tile.copy_async_b(0, 0, br, bb, K, sw);
     tile.copy_async_a(0, 0, ar, ab, K, sw);
     tile.copy_async_b(1, 0, br, bb + 64 * K, K, sw);

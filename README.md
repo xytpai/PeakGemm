@@ -21,20 +21,6 @@ An `8192 x 8192 x 8192` snapshot:
 | AMD Instinct MI455X | GFX1250 | FP16 | 2449.7 TFLOPS | 2329.6 TFLOPS |
 | AMD Instinct MI455X | GFX1250 | BF16 | 2565.6 TFLOPS | 2539.4 TFLOPS |
 
-### Optional phase-free gfx950 interleave
-
-`kernel::hgemm_interleave_gpu` is an opt-in FP16/BF16 NT path for aligned full
-tiles (`M,N % 256 == 0`, `K >= 128`, `K % 128 == 0`). It uses a fixed
-`256x256x64` block, `2x2` Wave64 layout, FP32 AGPR accumulation and the same
-wave-local `00 -> 01 -> 10 -> 11` traversal in every wave. MFMA, LDS reads and
-asynchronous buffer-to-LDS loads overlap **without wave-group phase staggering**.
-Existing HTI/default dispatch is unchanged.
-
-On the tested gfx950 system, repeated 8192 cubed Events/Graph runs of this revision
-improved throughput by about 2-3% versus unchanged HTI. This is not a general
-all-shapes/all-devices guarantee; long-K BF16 was approximately tied.
-See the [contract, synchronization ledger, tests and raw A/B results](docs/hgemm_interleave_gfx950.md).
-
 ## Project structure
 
 | Path | Description |
