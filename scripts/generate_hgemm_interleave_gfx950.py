@@ -3,7 +3,8 @@
 
 The generated include lives inside BlockTile::run. A single inline-asm region
 keeps accumulator and fragment lifetimes explicit. This is not an autotuner:
-geometry and the synchronization ledger are intentionally fixed. See
+geometry and the synchronization ledger are intentionally fixed. Every wave
+uses the same 00 -> 01 -> 11 -> 10 traversal. See
 docs/hgemm_interleave_gfx950.md before changing issue positions.
 """
 import argparse
@@ -16,8 +17,7 @@ FM, FN, KS = 2, 4, 2
 
 
 class Schedule:
-    def __init__(self, parity=0):
-        self.parity = parity
+    def __init__(self):
         self.slot = 0
         self.read_slot = 0
         self.tail = False
@@ -26,7 +26,7 @@ class Schedule:
     def register(self, operand, half, slot):
         # The operand retained by Q3 rotates through the physical half that Q2
         # has released. This is per-wave register reuse, NOT barrier phasing.
-        if operand == ("b" if self.parity == 0 else "a"):
+        if operand == "b":
             half ^= slot
         return f"{operand}{half}"
 
@@ -65,12 +65,12 @@ class Schedule:
         ]
 
     def compute(self, q, preloads=None):
-        quadrant = ((0, 1, 3, 2) if self.parity == 0 else (0, 2, 3, 1))[q]
+        quadrant = (0, 1, 3, 2)[q]
         if q == 2 and not self.prefetch:
             preloads = None
         if q == 3:
-            preloads = self.loads("b" if self.parity == 0 else "a", 0) if self.prefetch else []
-        n_fast = (self.parity == 1) if q < 2 else (self.parity == 0)
+            preloads = self.loads("b", 0) if self.prefetch else []
+        n_fast = q >= 2
         operations = []
         for step in range(FM * FN):
             m, n = (step // FN, step % FN) if n_fast else (step % FM, step // FM)
@@ -98,13 +98,13 @@ class Schedule:
         self.tail = tail
         self.prefetch = not tail or slot == 0
         result = ["s_waitcnt lgkmcnt(0)"]
-        result += self.compute(0, self.loads("b" if self.parity == 0 else "a", 1))
+        result += self.compute(0, self.loads("b", 1))
         result += ["s_waitcnt lgkmcnt(0)"]
         result += self.dma("b", 0)
-        result += self.compute(1, self.loads("a" if self.parity == 0 else "b", 1))
+        result += self.compute(1, self.loads("a", 1))
         result += ["s_waitcnt lgkmcnt(0)"]
         self.read_slot = 1 - slot
-        result += self.compute(2, self.loads("a" if self.parity == 0 else "b", 0))
+        result += self.compute(2, self.loads("a", 0))
         result += self.compute(3)
         result += ["s_add_u32 %[iter], %[iter], 1", "s_add_u32 %[off0], %[off0], 128"]
         assert result.count("s_barrier") == 2
@@ -118,22 +118,18 @@ def instructions():
     seed = Schedule()
     lines = ["s_mov_b32 %[saved_m0], m0", "s_mov_b32 %[iter], 0", "s_mov_b32 %[off0], 0"]
     lines += seed.loads("b", 0) + seed.loads("a", 0)
-    lines += ["s_cmp_eq_u32 %[parity], 0", "s_cbranch_scc1 .Lentry_even_%=", "s_branch .Lentry_odd_%="]
-    for parity, label in enumerate(("even", "odd")):
-        schedule = Schedule(parity)
-        lines += [
-            f".Lentry_{label}_%=:",
-            "s_sub_u32 %[limit], %[tiles], 2",
-            "s_cmp_eq_u32 %[limit], 0",
-            f"s_cbranch_scc1 .Ltail_{label}_%=",
-            f".L{label}_%=:",
-        ]
-        lines += schedule.tile(0) + schedule.tile(1)
-        lines += ["s_cmp_lt_u32 %[iter], %[limit]", f"s_cbranch_scc1 .L{label}_%=", f".Ltail_{label}_%=:"]
-        lines += schedule.tile(0, tail=True) + schedule.tile(1, tail=True)
-        lines += ["s_branch .Lend_%="]
+    schedule = Schedule()
     lines += [
-        ".Lend_%=:", "s_waitcnt vmcnt(0) lgkmcnt(0)", "s_nop 15", "s_nop 15", "s_mov_b32 m0, %[saved_m0]"
+        "s_sub_u32 %[limit], %[tiles], 2",
+        "s_cmp_eq_u32 %[limit], 0",
+        "s_cbranch_scc1 .Ltail_%=",
+        ".Lloop_%=:",
+    ]
+    lines += schedule.tile(0) + schedule.tile(1)
+    lines += ["s_cmp_lt_u32 %[iter], %[limit]", "s_cbranch_scc1 .Lloop_%=", ".Ltail_%=:"]
+    lines += schedule.tile(0, tail=True) + schedule.tile(1, tail=True)
+    lines += [
+        "s_waitcnt vmcnt(0) lgkmcnt(0)", "s_nop 15", "s_nop 15", "s_mov_b32 m0, %[saved_m0]"
     ]
     return lines
 
@@ -156,7 +152,7 @@ def operands():
     for op in ("a", "b"):
         for k in range(KS):
             outputs.append((f"{op}p{k}", "+v", f"{op}p[{k}]"))
-    inputs = [(n, "s", n) for n in ("ar", "br", "lds", "tiles", "last", "parity")]
+    inputs = [(n, "s", n) for n in ("ar", "br", "lds", "tiles", "last")]
     for op in ("a", "b"):
         for h in range(2):
             for i in range(2):
@@ -191,7 +187,7 @@ def main():
     if args.check:
         if not OUTPUT.exists() or OUTPUT.read_text() != generated:
             parser.error(f"{OUTPUT} is stale; run this script without --check")
-        print("interleave schedule is up to date; both wave traversals have matching barriers")
+        print("interleave schedule is up to date; all waves use one traversal with two barriers per BK64")
     else:
         OUTPUT.write_text(generated)
 

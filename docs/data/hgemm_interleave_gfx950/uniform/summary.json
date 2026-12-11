@@ -1,0 +1,156 @@
+[
+  {
+    "file": "events_1.csv",
+    "dtype": "fp16",
+    "samples": 30,
+    "hti_ms": 0.749132484,
+    "uniform_ms": 0.745764941,
+    "previous_ms": 0.7473373409999999,
+    "delta_vs_previous_pct": -0.21040029899963564,
+    "delta_vs_hti_pct": -0.4495256943096271,
+    "paired_delta_vs_previous_pct": -0.2146156489563289
+  },
+  {
+    "file": "events_1.csv",
+    "dtype": "bf16",
+    "samples": 30,
+    "hti_ms": 0.7096698880000001,
+    "uniform_ms": 0.7117467225,
+    "previous_ms": 0.713793814,
+    "delta_vs_previous_pct": -0.28679031113036935,
+    "delta_vs_hti_pct": 0.2926479670502635,
+    "paired_delta_vs_previous_pct": -0.2934236223832709
+  },
+  {
+    "file": "events_2.csv",
+    "dtype": "fp16",
+    "samples": 30,
+    "hti_ms": 0.7547718285,
+    "uniform_ms": 0.762257338,
+    "previous_ms": 0.766121745,
+    "delta_vs_previous_pct": -0.5044116062780657,
+    "delta_vs_hti_pct": 0.991757934961135,
+    "paired_delta_vs_previous_pct": -0.4784857101019224
+  },
+  {
+    "file": "events_2.csv",
+    "dtype": "bf16",
+    "samples": 30,
+    "hti_ms": 0.7107650640000001,
+    "uniform_ms": 0.7124480605,
+    "previous_ms": 0.7153121235,
+    "delta_vs_previous_pct": -0.4003934654408181,
+    "delta_vs_hti_pct": 0.2367866099845184,
+    "paired_delta_vs_previous_pct": -0.4043766044109276
+  },
+  {
+    "file": "graph_1.csv",
+    "dtype": "fp16",
+    "samples": 30,
+    "hti_ms": 0.754153997,
+    "uniform_ms": 0.7608612775,
+    "previous_ms": 0.7641405164999999,
+    "delta_vs_previous_pct": -0.429140835905395,
+    "delta_vs_hti_pct": 0.8893781013800117,
+    "paired_delta_vs_previous_pct": -0.6536300114220239
+  },
+  {
+    "file": "graph_1.csv",
+    "dtype": "bf16",
+    "samples": 30,
+    "hti_ms": 0.7103003265,
+    "uniform_ms": 0.712667763,
+    "previous_ms": 0.71559003,
+    "delta_vs_previous_pct": -0.408371676167707,
+    "delta_vs_hti_pct": 0.33330077597817365,
+    "paired_delta_vs_previous_pct": -0.39644477397648425
+  },
+  {
+    "file": "graph_2.csv",
+    "dtype": "fp16",
+    "samples": 30,
+    "hti_ms": 0.755568892,
+    "uniform_ms": 0.764783949,
+    "previous_ms": 0.7651763555,
+    "delta_vs_previous_pct": -0.05128314501348097,
+    "delta_vs_hti_pct": 1.219618369359754,
+    "paired_delta_vs_previous_pct": -0.17391495563957582
+  },
+  {
+    "file": "graph_2.csv",
+    "dtype": "bf16",
+    "samples": 30,
+    "hti_ms": 0.7108024955000001,
+    "uniform_ms": 0.713180691,
+    "previous_ms": 0.7163437605,
+    "delta_vs_previous_pct": -0.44155748600256395,
+    "delta_vs_hti_pct": 0.3345789463396587,
+    "paired_delta_vs_previous_pct": -0.41026224455450455
+  },
+  {
+    "file": "regression_k128.csv",
+    "dtype": "fp16",
+    "samples": 12,
+    "hti_ms": 0.045278491500000004,
+    "uniform_ms": 0.040368767,
+    "previous_ms": 0.040866785,
+    "delta_vs_previous_pct": -1.2186375806171212,
+    "delta_vs_hti_pct": -10.84339238642702,
+    "paired_delta_vs_previous_pct": -1.1749272299156843
+  },
+  {
+    "file": "regression_k128.csv",
+    "dtype": "bf16",
+    "samples": 12,
+    "hti_ms": 0.044430155,
+    "uniform_ms": 0.04014745,
+    "previous_ms": 0.04045845,
+    "delta_vs_previous_pct": -0.7686898534175146,
+    "delta_vs_hti_pct": -9.639185368585812,
+    "paired_delta_vs_previous_pct": -0.7766861603140551
+  },
+  {
+    "file": "regression_k1024.csv",
+    "dtype": "fp16",
+    "samples": 12,
+    "hti_ms": 0.12375704200000001,
+    "uniform_ms": 0.117918994,
+    "previous_ms": 0.12048135700000001,
+    "delta_vs_previous_pct": -2.1267713643032815,
+    "delta_vs_hti_pct": -4.717346104636222,
+    "paired_delta_vs_previous_pct": -2.0910399024340554
+  },
+  {
+    "file": "regression_k1024.csv",
+    "dtype": "bf16",
+    "samples": 12,
+    "hti_ms": 0.1170949825,
+    "uniform_ms": 0.11370593300000001,
+    "previous_ms": 0.115798283,
+    "delta_vs_previous_pct": -1.8068920762840612,
+    "delta_vs_hti_pct": -2.894273885732035,
+    "paired_delta_vs_previous_pct": -1.2804226175988753
+  },
+  {
+    "file": "regression_k16384.csv",
+    "dtype": "fp16",
+    "samples": 12,
+    "hti_ms": 1.5518277285,
+    "uniform_ms": 1.6629782915,
+    "previous_ms": 1.6581309434999998,
+    "delta_vs_previous_pct": 0.2923380701024936,
+    "delta_vs_hti_pct": 7.162558121540874,
+    "paired_delta_vs_previous_pct": 0.32838021334419265
+  },
+  {
+    "file": "regression_k16384.csv",
+    "dtype": "bf16",
+    "samples": 12,
+    "hti_ms": 1.4342901115,
+    "uniform_ms": 1.62374562,
+    "previous_ms": 1.615187466,
+    "delta_vs_previous_pct": 0.5298551518105876,
+    "delta_vs_hti_pct": 13.209008901404529,
+    "paired_delta_vs_previous_pct": 0.4585632662154282
+  }
+]

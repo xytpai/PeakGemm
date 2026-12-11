@@ -25,7 +25,8 @@ An `8192 x 8192 x 8192` snapshot:
 
 `kernel::hgemm_interleave_gpu` is an opt-in FP16/BF16 NT path for aligned full
 tiles (`M,N % 256 == 0`, `K >= 128`, `K % 128 == 0`). It uses AGPR accumulation,
-wave-local serpentine quadrants and asynchronous buffer-to-LDS loads **without
+wave-local serpentine quadrants (the same `00→01→11→10` direction in every
+wave) and asynchronous buffer-to-LDS loads **without
 wave-group phase staggering**. Existing HTI/default dispatch is unchanged.
 
 The measured 8192 cubed performance is close to HTI, not a consistent speedup;

@@ -36,9 +36,14 @@ quadrant_origin_m = wm*64  + hm*32
 quadrant_origin_n = wn*128 + hn*64
 ```
 
-Even waves traverse `00 -> 01 -> 11 -> 10`; odd waves `00 -> 10 -> 11 -> 01`.
-The two paths change operand traversal, **not barrier generations**. There is no
-conditional initial/terminal barrier, cohort counter or phase offset.
+**All waves traverse `00 -> 01 -> 11 -> 10`.** There is one steady-state
+instruction path and one drain, with no even/odd selector or alternate traversal.
+There is no conditional initial/terminal barrier, cohort counter or phase offset.
+
+An ablation of the preceding PR version (`8b5b114`) did not establish a material
+benefit from opposite traversal directions on adjacent waves. The simpler uniform
+direction therefore replaces the duplicated parity paths. This removes direction
+selection and code duplication, **not the interleaving within each wave**.
 
 A single inline-asm region keeps FP32 accumulators in AGPR and explicitly
 interleaves MFMA with 128-bit LDS reads. The operands retained through the last
@@ -68,7 +73,7 @@ For each steady-state BK64 tile `j` (Q0..Q3 denote traversal positions):
 | Start of Q3 / before its 3rd MFMA | Refill A1(j+2), then B1(j+2), after second-half readers have exited. |
 | Drain | No j+2 refills; waits use `vmcnt(0)`. Final wave-local waits retire remaining operations before direct C stores. |
 
-Both parity paths execute **the same two ordinary barrier generations per BK64**.
+All waves execute **the same two ordinary barrier generations per BK64**.
 Phase-free does not mean barrier-free. Do not delete these waits/barriers or move
 a refill across its reader-release boundary.
 
@@ -90,8 +95,11 @@ python scripts/generate_hgemm_interleave_gfx950.py
 python scripts/generate_hgemm_interleave_gfx950.py --check
 ```
 
-The emitted schedule/constraints were checked against the originally measured
-candidate. Geometry is deliberately not a public template parameter: changing
+The steady/drain tiles were checked instruction-for-instruction against the
+previous even-wave path. The generated sequence is now 430 symbolic instructions
+(previously 849 across the two parity paths); the parity argument, scalar branch
+and alternate path are deleted. The accumulator/fragment constraints are unchanged
+apart from removing the unused parity input. Geometry is deliberately not a public template parameter: changing
 only C++ tile constants would invalidate the generated addresses and waits.
 
 The algorithm was informed by the wave-local quadrant interleave in
@@ -146,7 +154,9 @@ Fewer VGPRs do not imply higher occupancy here.
 
 ## Performance and limitations
 
-**No claim of consistent speedup.** Below are the integrated PR implementation's
+**No claim of consistent speedup.** The following table records the initial
+parity-based implementation at `8b5b114` (retained as historical evidence), not
+the uniform-direction revision. These are the initial implementation's
 independent 8192 cubed runs on gfx950, 256CU, ROCm7.2.4. Driver product name is
 `AMD Radeon Graphics`; a retail SKU was not independently confirmed.
 600 warmups per implementation, 25 rounds x 100 launches, alternating AB/BA,
@@ -180,3 +190,58 @@ memory-sanitizer proof is included. Sentinel checks are only write-boundary
 checks. Exact probes require equality; random tolerances were not loosened to
 accept an incorrect fast kernel. Inputs with NaN/Inf or extreme overflow are
 outside the tested numerical set.
+
+## Uniform-direction simplification
+
+The API, block/wave geometry, DMA issue positions, synchronization ledger,
+precision and direct-store epilogue are unchanged. Only the redundant odd-wave
+path and direction selection are removed. Resources remain **112 VGPR + 128 AGPR,
+128 KiB LDS, zero scratch/spill**.
+
+A three-way A/B/C compares the immutable previous PR version (`8b5b114`, isolated
+namespace and its own generated include), the new compiled single-path kernel,
+and unchanged HTI. Unlike the preliminary runtime-selector ablation, this measures
+the actual branch/code removal. Same inputs/addresses, 600 warmups per path,
+30 rounds x100 calls, rotating/mirrored order; separate Events and Graph tests,
+two independent processes per mode. Second runs reverse dtype order. Clocks
+remain unlocked. All complete outputs match rocBLAS in these tests.
+
+| Mode/run | dtype | Previous parity ms | Uniform ms | Change vs previous |
+| --- | --- | ---: | ---: | ---: |
+| events_1 | FP16 | 0.747337 | 0.745765 | -0.21% |
+| events_1 | BF16 | 0.713794 | 0.711747 | -0.29% |
+| events_2 | FP16 | 0.766122 | 0.762257 | -0.50% |
+| events_2 | BF16 | 0.715312 | 0.712448 | -0.40% |
+| graph_1 | FP16 | 0.764141 | 0.760861 | -0.43% |
+| graph_1 | BF16 | 0.715590 | 0.712668 | -0.41% |
+| graph_2 | FP16 | 0.765176 | 0.764784 | -0.05% |
+| graph_2 | BF16 | 0.716344 | 0.713181 | -0.44% |
+
+Raw records and resource counts: [data/hgemm_interleave_gfx950/uniform](data/hgemm_interleave_gfx950/uniform).
+This is a simplification with no observed material regression, not a claim that
+opposite traversal is always useless for every shape or architecture. The small
+speed differences should not be overinterpreted.
+
+Validation reran the committed argument/reference/CPU/guard/Graph test and the
+extended full-output rocBLAS suite: **72 eager +72 Graph checks passed**, including
+8192 cubed. Every steady/drain BK64 tile retains the previous even path's exact
+instructions. Additional K=128/1024/16384 performance probes compare both revisions;
+the long-K limitation versus HTI remains. In the additional K=16384 run,
+uniform was +0.29% (FP16) / +0.53% (BF16) slower than the previous parity version.
+Both were substantially slower than HTI in this run: uniform +7.16% / +13.21%,
+previous parity +6.85% / +12.61%. These absolute gaps are larger than the earlier
+experimental snapshot; retain both records rather than treating one number as
+universal. There is no all-shapes speedup claim.
+
+Reproduce the current kernel/HTI results with the benchmark commands above.
+The prior implementation is available at `8b5b114`; the uniform comparison snapshots
+that exact header and generated include without changing default dispatch.
+
+For the three-way comparison, with the prior commit present in local Git history:
+
+```bash
+HIP_VISIBLE_DEVICES=0 bash scripts/bench_interleave_uniform.sh /tmp/interleave-uniform-ab
+```
+The script snapshots the old header/include into its output directory and does
+not alter the worktree. The checked-in benchmark remains the simpler two-way
+current-interleave/HTI comparison.

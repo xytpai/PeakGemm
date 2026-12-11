@@ -122,7 +122,7 @@ public:
     }
 
     PEAKGEMM_DEVICE_INLINE void run(BufferResource ar, BufferResource br, uint32_t ab, uint32_t bb,
-                                    uint32_t K, scalar_t *sa, scalar_t *sb, uint32_t parity) {
+                                    uint32_t K, scalar_t *sa, scalar_t *sb) {
         const swizzle_t sw;
         uint32_t lane = thread_ & 63;
         // LDS is packed as [stage][logical-half][wave-row][K].
@@ -162,8 +162,8 @@ public:
             }
         backend::floatx4_t af[2][2][2], bf[2][2][4];
         // One asm region keeps all 128 FP32 accumulator registers in AGPR.
-        // Both parity branches have identical barrier generations; parity only
-        // chooses the local quadrant traversal, never a wave-group phase.
+        // Every wave uses 00 -> 01 -> 11 -> 10, with matching barrier generations.
+        // There is no traversal selector or wave-group phase offset.
         if constexpr (std::is_same_v<scalar_t, __half>) {
 #define PEAKGEMM_INTERLEAVE_MFMA "v_mfma_f32_16x16x32_f16"
 #include "peak_gemm/kernel/detail/hgemm_interleave_gfx950.inc"
@@ -234,8 +234,7 @@ interleave_kernel(T *c, const T *a, const T *b, uint32_t M, uint32_t N, uint32_t
     tile.copy_async_a(1, 1, ar, ab + 32 * K + 64, K, sw);
     asm volatile("s_waitcnt vmcnt(8) lgkmcnt(0)\n\ts_barrier" ::: "memory");
     schedule_barrier();
-    uint32_t parity = __builtin_amdgcn_readfirstlane(threadIdx.x / 64 % 2);
-    tile.run(ar, br, ab, bb, K, sa, sb, parity);
+    tile.run(ar, br, ab, bb, K, sa, sb);
     // run() already retired this wave's DMA/LDS reads. No shared output stage remains.
     tile.store_direct(c, bi.m, bi.n, N);
 }

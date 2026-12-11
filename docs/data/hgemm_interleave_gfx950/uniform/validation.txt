@@ -1,0 +1,11 @@
+Uniform update:
+- All waves traverse00->01->11->10.
+- Removed parity argument/operand/readfirstlane/selector and entire alternate path.
+- Old even path tiles exactly match new tiles for slots0/1, steady state and drain.
+- Symbolic instructions849->430; two remaining scalar conditional branches are
+  the common drain-only check and K-loop backedge, not wave selection.
+- Resource counts112VGPR+128AGPR,128KiB LDS,zero scratch/spill (both dtypes).
+- Committed test passed.
+- Extended144 checks passed:72 eager +72 Graph, including8192^3 full outputs.
+- Scope: this is a code simplification, no universal throughput improvement claim.
+The committed three-way comparison script was also executed successfully end-to-end; additional raw results are in reproduced/.
