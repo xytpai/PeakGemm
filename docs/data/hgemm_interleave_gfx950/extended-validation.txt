@@ -1,0 +1,10 @@
+Additionally reran the measured full-output rocBLAS correctness matrix through
+the integrated public API: 72 eager + 72 Graph checks passed, including 8192^3.
+Shapes: (256,256,128), (256,512,256), (512,256,384), (512,512,512),
+(1024,1024,1024), (8192,8192,8192).
+Types: FP16 and BF16. Uniform [-1,1] seed12345 and exact multiples of1/16 seed731.
+3 reset rounds of16 launches; full reference/HTI checks and output sentinels.
+The committed benchmark independently checks the full output at8192^3 against
+rocBLAS with seed2231 before timing. The committed dependency-free test uses
+a naive FP32 GPU reference, CPU double samples, input guards and Graph replay.
+Neither this record nor sentinel checks constitute a memory-sanitizer proof.
