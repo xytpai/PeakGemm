@@ -24,14 +24,16 @@ An `8192 x 8192 x 8192` snapshot:
 ### Optional phase-free gfx950 interleave
 
 `kernel::hgemm_interleave_gpu` is an opt-in FP16/BF16 NT path for aligned full
-tiles (`M,N % 256 == 0`, `K >= 128`, `K % 128 == 0`). It uses AGPR accumulation,
-wave-local serpentine quadrants (the same `00→01→11→10` direction in every
-wave) and asynchronous buffer-to-LDS loads **without
-wave-group phase staggering**. Existing HTI/default dispatch is unchanged.
+tiles (`M,N % 256 == 0`, `K >= 128`, `K % 128 == 0`). It uses a fixed
+`256x256x64` block, `2x2` Wave64 layout, FP32 AGPR accumulation and the same
+wave-local `00 -> 01 -> 10 -> 11` traversal in every wave. MFMA, LDS reads and
+asynchronous buffer-to-LDS loads overlap **without wave-group phase staggering**.
+Existing HTI/default dispatch is unchanged.
 
-The measured 8192 cubed performance is close to HTI, not a consistent speedup;
-long-K regressions are documented. See the [contract, schedule, tests and
-reproducible A/B results](docs/hgemm_interleave_gfx950.md).
+On the tested gfx950 system, repeated 8192 cubed Events/Graph runs of this revision
+improved throughput by about 2-3% versus unchanged HTI. This is not a general
+all-shapes/all-devices guarantee; long-K BF16 was approximately tied.
+See the [contract, synchronization ledger, tests and raw A/B results](docs/hgemm_interleave_gfx950.md).
 
 ## Project structure
 

@@ -1,0 +1,11 @@
+Integrated triple2x2 revision validation:
+- Repository naive-reference/CPU/guard/Graph/invalid-argument test passed.
+- Extended full rocBLAS output checks:108eager +108Graph passed, including8192^3.
+- Generator --check passed; all760 instructions and158 constraints match the frozen tuned candidate.
+- Steady pair:256MFMA,64LDSreads,32DMA,4unconditional ordinary barriers.
+- No wave parity/cohort selector or phase offset.
+- ISA:151VGPR+256AGPR,total408,128KiBLDS,scratch0,VGPRspills0 in FP16/BF16.
+- Two independent Events and two Graph runs beat unchanged HTI at8192^3; raw samples included.
+- Non-HIP test compiles/runs and cleanly skips.
+- No clock/power changes and no original HTI/default-dispatch source changes.
+- Full test_all.sh was not run; unrelated backend kernels were not modified.

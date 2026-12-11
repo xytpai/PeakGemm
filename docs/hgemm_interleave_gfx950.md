@@ -1,247 +1,232 @@
-# Phase-free interleaved HGEMM on gfx950 (opt-in)
+# Phase-free, three-way interleaved HGEMM on gfx950 (opt-in)
 
-`hgemm_interleave_gpu` is an alternative **full-tile NT** FP16/BF16 path.
-It does **not** replace the existing HTI or change any dispatch. The purpose
-is a wave-local interleave without HTI's cross-wave phase staggering, not a
-claim of a universal or consistently faster GEMM.
+`hgemm_interleave_gpu` is a fixed full-tile NT FP16/BF16 path. This revision
+replaces the earlier 4x2-wave experiment with a **2x2 Wave64** schedule that
+interleaves MFMA, LDS reads and asynchronous buffer-to-LDS loads. It remains
+**phase-free**: all waves follow the same `00 -> 01 -> 10 -> 11` traversal
+and ordinary barrier generations. Existing HTI/default dispatch are unchanged.
 
 ```cpp
 #include "peak_gemm/kernel/hgemm_interleave_gfx950.hpp"
-
 // A contiguous [M,K], B contiguous [N,K], C contiguous [M,N].
 peak_gemm::kernel::hgemm_interleave_gpu(a, b, c, M, N, K, stream);
 ```
 
 ## Contract
 
-- gfx950, Wave64; FP16 or BF16 input/output; FP32 accumulation; `C=A*B^T`.
-- Fixed block `256x256x64`, two LDS slots, `4x2` waves / 512 threads.
-- Positive `M,N` divisible by 256; `K>=128` divisible by 128.
-- Device pointers on the selected device, 16-byte aligned, sufficient allocation.
-  Output may not overlap either input; read-only A and B may alias.
-- Flattened A/B/C byte offsets must fit uint32. The launcher checks shapes,
-  null/alignment, index/address overflow and output/input overlap **before launch**.
-  It does not query allocation sizes or the device on every call.
+- gfx950; FP16 or BF16 input/output; FP32 accumulation; `C=A*B^T`.
+- Fixed block256x256x64, two LDS slots,2x2 waves /256 threads.
+- Positive M,N divisible by256; K>=128 and divisible by128.
+- Device pointers on the selected device,16-byte aligned and sufficiently
+  allocated. Output must not overlap either input; read-only A/B may alias.
+- Host checks: shape, null/alignment, flattened uint32 byte range, pointer-range
+  overflow and output/input overlap. Allocation sizes/architecture are caller
+  preconditions, not queried on every invocation.
 - No bias, alpha/beta, split-K, tails, arbitrary strides or external preshuffle.
-- Stream-aware and Graph-capturable; no workspace/semaphore/host allocation.
-- Explicitly opt-in. The architecture must match the compiled gfx950 code.
+- Stream-aware, Graph-capturable; no external workspace/semaphore/host allocation.
+- Explicitly opt-in. Benchmark/test entry points reject or skip non-gfx950.
 
-## Geometry and schedule
+## Wave-local geometry
 
-Each wave owns a contiguous **64x128** logical output rectangle, divided into
-four adjacent 32x64 quadrants. For `wm=wave/2`, `wn=wave%2`, `hm,hn in {0,1}`:
+Each wave owns a contiguous128x128 output rectangle, split into four adjacent
+64x64 quadrants. With `wm=wave/2`, `wn=wave%2`, `hm,hn in{0,1}`:
 
 ```text
-quadrant_origin_m = wm*64  + hm*32
+quadrant_origin_m = wm*128 + hm*64
 quadrant_origin_n = wn*128 + hn*64
+
+All waves: C00 -> C01 -> C10 -> C11
 ```
 
-**All waves traverse `00 -> 01 -> 11 -> 10`.** There is one steady-state
-instruction path and one drain, with no even/odd selector or alternate traversal.
-There is no conditional initial/terminal barrier, cohort counter or phase offset.
+A quadrant executes32 MFMA16x16x32 instructions for BK64. Each half-operand
+takes8 ds_read_b128 instructions/wave. Each cooperative global-to-LDS half-tile
+takes4 buffer_load_dwordx4 ... lds instructions/wave. FP32 accumulators stay
+in256 AGPR per lane across the full K loop.
 
-An ablation of the preceding PR version (`8b5b114`) did not establish a material
-benefit from opposite traversal directions on adjacent waves. The simpler uniform
-direction therefore replaces the duplicated parity paths. This removes direction
-selection and code duplication, **not the interleaving within each wave**.
+No parity selector or alternate-direction schedule is present. There is no
+conditional initial/terminal barrier, cohort counter, wave-group phase offset,
+or different barrier generation for different waves. This does **not** mean
+barrier-free: cooperative LDS production/consumption still needs ordinary sync.
 
-A single inline-asm region keeps FP32 accumulators in AGPR and explicitly
-interleaves MFMA with 128-bit LDS reads. The operands retained through the last
-quadrant rotate into physical registers released by the preceding quadrant,
-allowing next-slot prefetch without another full set of fragment registers.
-K128 is statically unrolled; the last two BK64 tiles have a separate drain.
+## Schedule and data lifetime ledger
 
-### Data lifetime / synchronization ledger
+Notation Axy/Bxy: x is the physical K slot (0 or1), y is the operand half.
+Each loop processes two BK64 tiles. Next means the same slot's next reuse
+(two logical K tiles later), not an extra computed tile or a third LDS slot.
 
-The prologue uses the existing `raw_buffer_load_lds` primitive to cooperatively
-populate two packed slots, issuing 16 VMEM instructions per wave. `vmcnt(8)`
-followed by a uniform barrier makes slot0 ready while slot1 is in flight.
-Logical wave-local rows are permuted into half-slots in LDS; caller inputs
-remain in ordinary row-major NT layout.
+Prologue issues slot0 B0/A0/B1/A1, then slot1 B0/A0/B1:28 VMEM instructions/wave.
+`vmcnt(4)+barrier` also completes slot1 B0/A0. Slot1 A1 is deliberately issued
+as **This A11** immediately before the first C00 computation.
 
-For each steady-state BK64 tile `j` (Q0..Q3 denote traversal positions):
+Within each quadrant, independent LDS reads are paired one-by-one with the
+first MFMA instructions; remaining MFMA continue without further LDS reads.
+Global-to-LDS instructions are also inserted into the compute window. The table
+uses1-based MFMA positions; all waves reach the same barriers.
 
-| Point | Operation / required invariant |
-| --- | --- |
-| Q0 entry | `lgkmcnt(0)` retires the current first-half A/B reads. |
-| After Q0's 12th MFMA | Uniform barrier releases those old half-slot readers. |
-| Before Q1 | Refill B0(j+2), two direct global-to-LDS instructions per wave. |
-| After Q1's 9th MFMA | Refill A0(j+2), two instructions. First-half readers were released at the Q0 barrier. |
-| Q2 entry | `lgkmcnt(0)` retires all current second-half A/B reads. |
-| After Q2's 8th MFMA | `vmcnt(4)` retires older next-slot requests while allowing current B0/A0 refills to remain outstanding; a uniform barrier completes producer/consumer and second-half-reader handoff. |
-| Q2/Q3 | Load next-slot first-half fragments into released physical registers while calculating independent outputs. |
-| Start of Q3 / before its 3rd MFMA | Refill A1(j+2), then B1(j+2), after second-half readers have exited. |
-| Drain | No j+2 refills; waits use `vmcnt(0)`. Final wave-local waits retire remaining operations before direct C stores. |
+| Compute / first tile | LDS prefetch | Async global-to-LDS |
+| --- | --- | --- |
+| Before C00 | Seed B00/A00 fragments | This A11 |
+| C00 | B01 after MFMA1..8 | After MFMA16: `vmcnt(8) lgkmcnt(0)` + reader barrier; Next B00 after MFMA17/19/21/23 |
+| C01 | A01 after MFMA1..8 | Next A00 after MFMA9/11/13/15 |
+| C10 | A10 after MFMA1..8 | Next B01 after MFMA9/11/13/15; after MFMA32: `vmcnt(12) lgkmcnt(0)` + barrier |
+| C11 | B10 after MFMA1..8 | Next A01 after MFMA1/3/5/7 |
 
-All waves execute **the same two ordinary barrier generations per BK64**.
-Phase-free does not mean barrier-free. Do not delete these waits/barriers or move
-a refill across its reader-release boundary.
+| Compute / second tile | LDS prefetch | Async global-to-LDS |
+| --- | --- | --- |
+| C00 | B11 after MFMA1..8 | After MFMA16: `lgkmcnt(0)` + reader barrier; Next B10 after MFMA17/19/21/23 |
+| C01 | A11 after MFMA1..8 | Next A10 after MFMA9/11/13/15 |
+| C10 | None | Next B11 after MFMA9/11/13/15; after MFMA32: `vmcnt(12) lgkmcnt(0)` + barrier |
+| C11 | Next pair B00/A00 after MFMA1..16 | None |
 
-After accumulation, each wave converts and stores its own C elements directly
-to global memory. There is no output LDS shuffle or corresponding final
-workgroup barrier.
+Registers for A00 are dead after C01, so A10 may reuse them during C10.
+B00 is dead after C10, so B10 may reuse those registers during C11.
+Prefetching across the pair boundary is software pipelining, not unrolling more
+than two tiles. The final pair has an explicit drain with no unused j+2 refills;
+it still issues the valid deferred This A11. Its C10 waits use vmcnt(0).
 
-### Source organization
+### Important wait-retiming invariant
 
-- `include/peak_gemm/kernel/hgemm_interleave_gfx950.hpp`: fixed geometry, address
-  setup, cooperative prologue, direct stores and checked launcher.
-- `detail/hgemm_interleave_gfx950.inc`: generated symbolic instruction schedule
-  and register constraints, shared between FP16/BF16 opcode selection.
-- `scripts/generate_hgemm_interleave_gfx950.py`: readable schedule and
-  synchronization assertions. No experimental phase/tuning switches.
+The earlier2x2 version waited for next-pair A10 too early, at the second C10's
+`vmcnt(4)`. This revision changes only that threshold to **vmcnt(12)** and adds
+**vmcnt(8)** to the following pair's first C00 **existing** reader barrier:
+
+1. At the end of a pair, vmcnt(12) completes the next pair's slot0, allowing the
+   newer slot1 B0/A0/B1 requests to remain in flight.
+2. That pair's C11 can safely prefetch the next slot0 B00/A00.
+3. The next pair issues This A11 (4 requests). Its C00 barrier first waits
+   vmcnt(8), completing slot1 B0/A0 while the newer B1/A1 can remain in flight.
+4. The subsequent C10 may safely prefetch A10. All producer waves have joined
+   the same ordinary barrier; this is not a wave-group phase arrangement.
+
+The barrier count/placement and all MFMA/LDS/DMA instructions are unchanged by
+this retiming. Do not relax one threshold without the other completion check.
+Source-level single-variable evidence is in `triple_2x2/retime-audit.json`.
+Final wave-local waits retire outstanding operations, then C is converted and
+stored directly to global memory. There is no C-LDS epilogue shuffle.
+
+## Source / generator
+
+- `include/peak_gemm/kernel/hgemm_interleave_gfx950.hpp`: fixed geometry,
+  addresses, prologue, direct stores, checked stream-aware launcher.
+- `detail/hgemm_interleave_gfx950.inc`: generated single asm region with explicit
+  accumulator/fragment constraints; shared FP16/BF16 opcode selection.
+- `scripts/generate_hgemm_interleave_gfx950.py`: fixed readable schedule,
+  steady/drain instruction assertions. No phase or tuning switch.
 
 ```bash
 python scripts/generate_hgemm_interleave_gfx950.py
 python scripts/generate_hgemm_interleave_gfx950.py --check
 ```
 
-The steady/drain tiles were checked instruction-for-instruction against the
-previous even-wave path. The generated sequence is now 430 symbolic instructions
-(previously 849 across the two parity paths); the parity argument, scalar branch
-and alternate path are deleted. The accumulator/fragment constraints are unchanged
-apart from removing the unused parity input. Geometry is deliberately not a public template parameter: changing
-only C++ tile constants would invalidate the generated addresses and waits.
+The integrated generator was checked against all760 symbolic instructions and
+all158 operand constraints of the independently validated tuned candidate.
+Per wave/K128:256 MFMA,64 LDS reads,32 DMA instructions,4 ordinary barriers.
+The number of scalar branches is limited to loop/drain control, never wave grouping.
 
-The algorithm was informed by the wave-local quadrant interleave in
-[AITER's gfx1250 TDM implementation](https://github.com/ROCm/aiter/blob/e279372e3fbc85aec5c56224e53faf5168d0bb5e/aiter/ops/flydsl/kernels/gemm_a16w16_tdm_gfx1250.py).
-This gfx950 implementation uses HTI-style buffer-to-LDS issuance, **not TDM**,
-Wave64 MFMA rather than Wave32 WMMA, and a target-specific synchronization ledger.
-MI455 default/consumer tiles are not claimed to be optimal for gfx950.
+The local quadrant method is informed by
+[AITER's MI455/gfx1250 interleave](https://github.com/ROCm/aiter/blob/e279372e3fbc85aec5c56224e53faf5168d0bb5e/aiter/ops/flydsl/kernels/gemm_a16w16_tdm_gfx1250.py).
+This is an architecture-specific Wave64 MFMA/buffer-to-LDS adaptation, not TDM
+execution on gfx950 and not a claim that MI455 default tiles are globally optimal.
 
-## Validation / reproduction
-
-Ordinary repository test; no rocBLAS link dependency:
+## Reproduce tests and benchmarks
 
 ```bash
 BACKEND=rocm bash build_single.sh tests/gemm/test_hgemm_interleave_gfx950.cpp
 HIP_VISIBLE_DEVICES=0 ./a.out
-```
 
-Covers FP16/BF16, invalid arguments (including huge products), minimum K,
-pipeline transitions, rectangular outputs, long K, binary-scale exact probes,
-dense random data, a naive FP32 reference and independent CPU double-dot samples,
-offset pointers, input preservation, output sentinels, a non-default stream
-and repeated Graph execution.
-
-Full-output rocBLAS correctness and no-profiler A/B benchmark:
-
-```bash
 BACKEND=rocm bash build_single.sh benchmarks/hgemm_interleave_gfx950.cpp -lrocblas
-HIP_VISIBLE_DEVICES=0 ./a.out 8192 -1 25 100 8192
+HIP_VISIBLE_DEVICES=0 ./a.out 8192 -1 30 100 8192
 
 BACKEND=rocm bash build_single.sh benchmarks/hgemm_interleave_gfx950.cpp -lrocblas -DGRAPH_MODE
-HIP_VISIBLE_DEVICES=0 ./a.out 8192 -1 25 100 8192
+HIP_VISIBLE_DEVICES=0 ./a.out 8192 -1 30 100 8192
 ```
 
-Arguments: `K`, dtype (`-1` both, `0` FP16, `1` BF16), rounds, iterations/sample,
-square output dimension `N` (M=N). The benchmark validates against rocBLAS before
-timing and emits **all samples**, median and p10/p90.
+Benchmark arguments: K, dtype(-1 both,0 FP16,1 BF16), rounds,
+iterations/sample, square output dimension N(M=N). Full rocBLAS correctness
+runs before timing; every sample and summary is printed.
+
+The ordinary test does not link rocBLAS: independent naive FP32 GPU reference,
+CPU double-dot samples, exact binary-scale and dense-random probes,
+invalid-argument checks, offset pointers, input preservation/output guards,
+non-default stream and repeated Graph execution. Added K640/768/1152 cases
+exercise further pair/drain transitions. A non-HIP host build cleanly skips.
+
+Integrated-API extended validation: **108 eager +108 Graph checks passed**,
+including full8192 cubed, long K16384, rectangles and exact/random inputs.
+The preceding frozen experiment additionally ran a smaller overlapping matrix,
+for360 checks total. Accuracy thresholds were not loosened; exact probes require
+equality. Full8192 cubed benchmark outputs are equal to rocBLAS for tested inputs.
+Sentinel checks are not a memory-sanitizer proof.
+
+## Resources and performance
+
+ROCm7.2.4 / HIP7.2 / AMD clang22; `-O3 --offload-arch=gfx950 -std=c++20`.
+Tested device gfx950:sramecc+:xnack-,256CU,160KiB LDS/CU. Driver product name
+`AMD Radeon Graphics`; retail SKU not independently confirmed.
+HIP logical0 PCI0000:75:00.0 maps to rocm-smi card3.
+
+| Path | VGPR | AGPR | Combined allocation | LDS | Scratch / spills |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unchanged HTI |128|128|256|128KiB|0 /0|
+| Tuned interleave |151|256|408|128KiB|0 /0|
+
+Both are limited to one workgroup/CU by LDS. HTI uses8 waves/WG, candidate4;
+occupancy annotations are2 and1 respectively. Do not compare aggregate
+wave-cycle PMC counts between them as wall-clock ratios.
+
+### Integrated PR implementation:8192 cubed
+
+600 warmups/path,30 rounds x100 calls, AB/BA alternation, same inputs/output
+addresses, dense random seed2231, hot reused buffers, FP32 accumulation,
+no bias/split-K. Graph captures100 calls with8 additional warmup replays.
+No profiler, clock lock or power-limit change. All samples retained.
+Allocation, compilation, reference and initialization excluded.
+These are device timings, not cold-cache or host end-to-end measurements.
+
+| Mode/run | dtype | HTI ms | Interleave ms | Interleave TFLOPS | Throughput gain |
+| --- | --- | ---: | ---: | ---: | ---: |
+| events_1 | FP16 | 0.744921 | 0.722860 | 1521.1 | +3.05% |
+| events_1 | BF16 | 0.699439 | 0.680392 | 1616.0 | +2.80% |
+| events_2 | FP16 | 0.750612 | 0.729590 | 1507.0 | +2.88% |
+| events_2 | BF16 | 0.709092 | 0.695291 | 1581.4 | +1.98% |
+| graph_1 | FP16 | 0.748872 | 0.729967 | 1506.2 | +2.59% |
+| graph_1 | BF16 | 0.709492 | 0.694707 | 1582.7 | +2.13% |
+| graph_2 | FP16 | 0.751247 | 0.729813 | 1506.6 | +2.94% |
+| graph_2 | BF16 | 0.709341 | 0.695729 | 1580.4 | +1.96% |
+
+Raw results and environment: [triple_2x2 data](data/hgemm_interleave_gfx950/triple_2x2).
+The preceding frozen candidate also beat HTI in three independent Events and three
+Graph runs: FP16 throughput +2.45–2.84%, BF16 +1.82–3.06%. This validates the
+target workload on this device, **not all shapes, devices or numerical inputs**.
+Absolute times vary with the unlocked frequency/power state; use within-run ratios.
+
+A wait-only causal ablation (same geometry, address/compute/DMA/barrier stream):
+FP16 before-retime0.758263ms ->0.727795ms; BF16 0.710749ms ->0.681958ms,
+about4% latency reduction. See retained raw data and wait-only diff.
+No instruction-level ATT stall attribution is claimed.
+
+### Other K values and limitations
+
+The frozen candidate's same-M=N=8192 regression,14 rounds x80 calls:
+
+| K | FP16 latency change vs HTI | BF16 latency change vs HTI |
+| --- | ---: | ---: |
+|128|-11.06%|-10.96%|
+|1024|-7.06%|-5.99%|
+|4096|-3.93%|-3.55%|
+|16384|-2.35%|+0.10%|
+
+K16384 BF16 is approximately tied, not a win. Current path remains opt-in.
+No special-value/denormal sweep, tail/stride support or sanitizer proof is claimed.
+Historical initial-parity and4x2-uniform performance/limitations remain in the
+data directories and Git history; do not label those as measurements of this revision.
+
+For an optional current-vs-prior-revision comparison:
 
 ```bash
-hipcc --offload-arch=gfx950 -DROCM_TARGET=950 -O3 -std=c++20 -Iinclude \
-  --cuda-device-only -S benchmarks/hgemm_interleave_gfx950.cpp -o interleave.s
+HIP_VISIBLE_DEVICES=0 bash scripts/bench_interleave_revision.sh /tmp/interleave-ab
+# Optional second argument: a prior commit (default6358fd6).
 ```
 
-Measured resources with ROCm7.2.4 / clang22:
-
-| Implementation | Architectural VGPR | AGPR | Scratch / spills | LDS |
-| --- | ---: | ---: | ---: | ---: |
-| Original HTI |128|128|0 / 0|128KiB|
-| Interleave |112|128|0 / 0|128KiB|
-
-Both have the same residency regime (1WG/CU on the tested 160KiB-LDS/CU device).
-Fewer VGPRs do not imply higher occupancy here.
-
-## Performance and limitations
-
-**No claim of consistent speedup.** The following table records the initial
-parity-based implementation at `8b5b114` (retained as historical evidence), not
-the uniform-direction revision. These are the initial implementation's
-independent 8192 cubed runs on gfx950, 256CU, ROCm7.2.4. Driver product name is
-`AMD Radeon Graphics`; a retail SKU was not independently confirmed.
-600 warmups per implementation, 25 rounds x 100 launches, alternating AB/BA,
-preallocated/reused hot buffers, same inputs/outputs, FP32 accumulation,
-no bias or split-K. Clocks/power limit untouched and unlocked; no profiler.
-Graph mode captures 100 calls and adds 8 warmup replays.
-
-| Mode/run | dtype | HTI median ms | Interleave median ms | Latency delta |
-| --- | --- | ---: | ---: | ---: |
-| Events1 | FP16 |0.744327|0.744557|+0.03%|
-| Events2 | FP16 |0.748847|0.754895|+0.81%|
-| Events1 | BF16 |0.697909|0.699756|+0.26%|
-| Events2 | BF16 |0.708058|0.713121|+0.71%|
-| Graph1 | FP16 |0.748352|0.751799|+0.46%|
-| Graph2 | FP16 |0.749948|0.757841|+1.05%|
-| Graph1 | BF16 |0.708131|0.713389|+0.74%|
-| Graph2 | BF16 |0.708839|0.712878|+0.57%|
-
-Raw records: [data/hgemm_interleave_gfx950](data/hgemm_interleave_gfx950).
-These are device event/Graph timings, not cold/rotary-cache or application
-end-to-end latency. Positive delta means slower; differences around 1% should
-not be advertised as a universal win on an unlocked-clock device.
-
-The preceding, instruction-equivalent experimental version was also tested at
-M=N=8192 with K=128/1024/4096/16384. Short K improved; **BF16 K=16384 regressed
-about 4.4%** against HTI. The opt-in path therefore does not replace HTI.
-Do not generalize the 8192 cubed near-parity result to every shape.
-
-No special-value/denormal semantics sweep, arbitrary-stride/tail support or
-memory-sanitizer proof is included. Sentinel checks are only write-boundary
-checks. Exact probes require equality; random tolerances were not loosened to
-accept an incorrect fast kernel. Inputs with NaN/Inf or extreme overflow are
-outside the tested numerical set.
-
-## Uniform-direction simplification
-
-The API, block/wave geometry, DMA issue positions, synchronization ledger,
-precision and direct-store epilogue are unchanged. Only the redundant odd-wave
-path and direction selection are removed. Resources remain **112 VGPR + 128 AGPR,
-128 KiB LDS, zero scratch/spill**.
-
-A three-way A/B/C compares the immutable previous PR version (`8b5b114`, isolated
-namespace and its own generated include), the new compiled single-path kernel,
-and unchanged HTI. Unlike the preliminary runtime-selector ablation, this measures
-the actual branch/code removal. Same inputs/addresses, 600 warmups per path,
-30 rounds x100 calls, rotating/mirrored order; separate Events and Graph tests,
-two independent processes per mode. Second runs reverse dtype order. Clocks
-remain unlocked. All complete outputs match rocBLAS in these tests.
-
-| Mode/run | dtype | Previous parity ms | Uniform ms | Change vs previous |
-| --- | --- | ---: | ---: | ---: |
-| events_1 | FP16 | 0.747337 | 0.745765 | -0.21% |
-| events_1 | BF16 | 0.713794 | 0.711747 | -0.29% |
-| events_2 | FP16 | 0.766122 | 0.762257 | -0.50% |
-| events_2 | BF16 | 0.715312 | 0.712448 | -0.40% |
-| graph_1 | FP16 | 0.764141 | 0.760861 | -0.43% |
-| graph_1 | BF16 | 0.715590 | 0.712668 | -0.41% |
-| graph_2 | FP16 | 0.765176 | 0.764784 | -0.05% |
-| graph_2 | BF16 | 0.716344 | 0.713181 | -0.44% |
-
-Raw records and resource counts: [data/hgemm_interleave_gfx950/uniform](data/hgemm_interleave_gfx950/uniform).
-This is a simplification with no observed material regression, not a claim that
-opposite traversal is always useless for every shape or architecture. The small
-speed differences should not be overinterpreted.
-
-Validation reran the committed argument/reference/CPU/guard/Graph test and the
-extended full-output rocBLAS suite: **72 eager +72 Graph checks passed**, including
-8192 cubed. Every steady/drain BK64 tile retains the previous even path's exact
-instructions. Additional K=128/1024/16384 performance probes compare both revisions;
-the long-K limitation versus HTI remains. In the additional K=16384 run,
-uniform was +0.29% (FP16) / +0.53% (BF16) slower than the previous parity version.
-Both were substantially slower than HTI in this run: uniform +7.16% / +13.21%,
-previous parity +6.85% / +12.61%. These absolute gaps are larger than the earlier
-experimental snapshot; retain both records rather than treating one number as
-universal. There is no all-shapes speedup claim.
-
-Reproduce the current kernel/HTI results with the benchmark commands above.
-The prior implementation is available at `8b5b114`; the uniform comparison snapshots
-that exact header and generated include without changing default dispatch.
-
-For the three-way comparison, with the prior commit present in local Git history:
-
-```bash
-HIP_VISIBLE_DEVICES=0 bash scripts/bench_interleave_uniform.sh /tmp/interleave-uniform-ab
-```
-The script snapshots the old header/include into its output directory and does
-not alter the worktree. The checked-in benchmark remains the simpler two-way
-current-interleave/HTI comparison.
+The script snapshots old source into its output directory; it does not modify
+the worktree. The standard benchmark above is the simpler current/HTI A/B.

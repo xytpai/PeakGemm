@@ -35,7 +35,7 @@ public:
         BLOCK_M = 256,
         BLOCK_N = 256,
         BLOCK_K = 64,
-        BLOCK_M_WARPS = 4,
+        BLOCK_M_WARPS = 2,
         BLOCK_N_WARPS = 2,
         WARP_MASK = WARP_SIZE - 1,
         WARP_SHIFT = core::Log2<WARP_SIZE>::value,
@@ -127,43 +127,43 @@ public:
         uint32_t lane = thread_ & 63;
         // LDS is packed as [stage][logical-half][wave-row][K].
         // DMA row permutation makes each wave's four logical quadrants adjacent.
-        uint32_t ap[2], bp[2], ga[2][2], gb[2][2];
+
+        uint32_t ap[2], bp[2], ga[2][4], gb[2][4];
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
-            ap[k] = uint32_t(uintptr_t(sa)) + 2 * sw((warp_ / 2 * 32 + lane % 16) * 64 + k * 32 + lane / 16 * 8);
+            ap[k] = uint32_t(uintptr_t(sa)) + 2 * sw((warp_ / 2 * 64 + lane % 16) * 64 + k * 32 + lane / 16 * 8);
             bp[k] = uint32_t(uintptr_t(sb)) + 2 * sw((warp_ % 2 * 64 + lane % 16) * 64 + k * 32 + lane / 16 * 8);
         }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            uint32_t x = sw((thread_ + i * 512) * 8), r = x / 64;
-            uint32_t row = r / 32 * 64 + r % 32;
-            ga[0][i] = (ab + row * K + x % 64) * 2 + 256;
-            ga[1][i] = (ab + row * K + x % 64) * 2 + K * 64 + 256;
-        }
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            uint32_t x = sw((thread_ + i * 512) * 8), r = x / 64;
-            uint32_t row = r / 64 * 128 + r % 64;
-            gb[0][i] = (bb + row * K + x % 64) * 2 + 256;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t x = sw((thread_ + i * 256) * 8), r = x / 64;
+            uint32_t ra = r / 64 * 128 + r % 64;
+            uint32_t rb = r / 64 * 128 + r % 64;
+            ga[0][i] = (ab + ra * K + x % 64) * 2 + 256;
+            ga[1][i] = (ab + ra * K + x % 64) * 2 + K * 128 + 128;
+            gb[0][i] = (bb + rb * K + x % 64) * 2 + 256;
             gb[1][i] = gb[0][i] + K * 128;
         }
         uint32_t lds = __builtin_amdgcn_readfirstlane(uint32_t(uintptr_t(sa)) + warp_ * 1024);
-        // lds/last are retained asm inputs to preserve the validated register allocation.
         uint32_t tiles = __builtin_amdgcn_readfirstlane(K / 64), last = tiles - 1;
-        uint32_t iter, off0, saved_m0, limit;
-        uint32_t lda[2][2][2], ldb[2][2][2];
+        uint32_t iter, off0, off1, saved_m0, limit;
+        uint32_t lda[2][2][4], ldb[2][2][4];
 #pragma unroll
-        for (int h = 0; h < 2; ++h)
+        for (int half = 0; half < 2; ++half)
             for (int st = 0; st < 2; ++st) {
 #pragma unroll
-                for (int i = 0; i < 2; ++i) lda[h][st][i] = lds + st * 32768 + h * 16384 + i * 8192;
-#pragma unroll
-                for (int i = 0; i < 2; ++i) ldb[h][st][i] = lds + 65536 + st * 32768 + h * 16384 + i * 8192;
+                for (int i = 0; i < 4; ++i) {
+                    lda[half][st][i] = lds + st * 32768 + half * 16384 + i * 4096;
+                    ldb[half][st][i] = lds + 65536 + st * 32768 + half * 16384 + i * 4096;
+                }
             }
-        backend::floatx4_t af[2][2][2], bf[2][2][4];
-        // One asm region keeps all 128 FP32 accumulator registers in AGPR.
-        // Every wave uses 00 -> 01 -> 11 -> 10, with matching barrier generations.
+        backend::floatx4_t af[2][2][4], bf[2][2][4];
+        // One asm region keeps all 256 FP32 accumulator registers in AGPR.
+        // Every wave uses 00 -> 01 -> 10 -> 11, with matching barrier generations.
         // There is no traversal selector or wave-group phase offset.
+        // vmcnt(12) at pair end allows the next A0 to remain in flight;
+        // vmcnt(8) at the following pair's existing C00 reader barrier
+        // completes it before the C10 A0 prefetch. Never relax one alone.
         if constexpr (std::is_same_v<scalar_t, __half>) {
 #define PEAKGEMM_INTERLEAVE_MFMA "v_mfma_f32_16x16x32_f16"
 #include "peak_gemm/kernel/detail/hgemm_interleave_gfx950.inc"
@@ -208,7 +208,7 @@ private:
 };
 
 template <class T>
-__attribute__((amdgpu_waves_per_eu(2, 2), amdgpu_flat_work_group_size(512, 512)))
+__attribute__((amdgpu_waves_per_eu(1, 1), amdgpu_flat_work_group_size(256, 256)))
 __global__ void
 interleave_kernel(T *c, const T *a, const T *b, uint32_t M, uint32_t N, uint32_t K) {
     using SW = core::XorSwizzle<3, 3, 3>;
@@ -221,18 +221,19 @@ interleave_kernel(T *c, const T *a, const T *b, uint32_t M, uint32_t N, uint32_t
     auto *sb = &sm.b[0][0][0][0];
     BT tile(threadIdx.x, sa, sb);
     auto ar = make_buffer_resource(a), br = make_buffer_resource(b);
-    // Prologue: issue both K slots. vmcnt(8) completes the first slot;
-    // the next slot remains in flight while the first tile computes.
+    // Seven half-tiles x four buffer instructions: slot0 A0/A1/B0/B1,
+    // then slot1 B0/A0/B1. vmcnt(4) also completes slot1 A0/B0.
+    // The eighth half (slot1 A1) is deliberately issued inside run().
+    // See the two-pair producer/reader ledger in docs/hgemm_interleave_gfx950.md.
     tile.copy_async_b(0, 0, br, bb, K, sw);
     tile.copy_async_a(0, 0, ar, ab, K, sw);
     tile.copy_async_b(1, 0, br, bb + 64 * K, K, sw);
-    tile.copy_async_a(1, 0, ar, ab + 32 * K, K, sw);
+    tile.copy_async_a(1, 0, ar, ab + 64 * K, K, sw);
     schedule_barrier();
     tile.copy_async_b(0, 1, br, bb + 64, K, sw);
     tile.copy_async_a(0, 1, ar, ab + 64, K, sw);
     tile.copy_async_b(1, 1, br, bb + 64 * K + 64, K, sw);
-    tile.copy_async_a(1, 1, ar, ab + 32 * K + 64, K, sw);
-    asm volatile("s_waitcnt vmcnt(8) lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    asm volatile("s_waitcnt vmcnt(4) lgkmcnt(0)\n\ts_barrier" ::: "memory");
     schedule_barrier();
     tile.run(ar, br, ab, bb, K, sa, sb);
     // run() already retired this wave's DMA/LDS reads. No shared output stage remains.
@@ -286,7 +287,7 @@ void hgemm_interleave_gpu(
         throw std::invalid_argument("Interleave grid exceeds uint32");
     }
     interleave_gfx950_detail::interleave_kernel<scalar_t>
-        <<<dim3(static_cast<uint32_t>(blocks)), 512, 0, stream>>>(c, a, b, m, n, k);
+        <<<dim3(static_cast<uint32_t>(blocks)), 256, 0, stream>>>(c, a, b, m, n, k);
 }
 
 } // namespace peak_gemm::kernel

@@ -148,7 +148,7 @@ template <typename T>
 void suite(hipStream_t stream) {
     check_arguments<T>();
     for (const auto shape : std::vector<std::array<uint32_t, 3>>{
-             {256, 256, 128}, {256, 512, 256}, {512, 256, 384}, {512, 512, 512}, {1024, 1024, 1024}, {256, 256, 8192}, {256, 256, 16384}}) {
+             {256, 256, 128}, {256, 512, 256}, {512, 256, 384}, {512, 512, 512}, {512, 768, 640}, {768, 512, 768}, {1024, 768, 1152}, {1024, 1024, 1024}, {256, 256, 8192}, {256, 256, 16384}}) {
         for (bool exact : {false, true}) check_shape<T>(shape[0], shape[1], shape[2], exact, stream);
     }
 }
