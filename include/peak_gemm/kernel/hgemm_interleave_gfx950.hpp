@@ -152,8 +152,8 @@ public:
 #pragma unroll
         for (uint32_t i = begin; i < end; ++i) {
             const uint32_t step = i / WARP_K_STEPS, k = i % WARP_K_STEPS;
-            const uint32_t m = HalfM == 0 ? step % WARP_M_STEPS : step / WARP_N_STEPS;
-            const uint32_t n = HalfM == 0 ? step / WARP_M_STEPS : step % WARP_N_STEPS;
+            const uint32_t m = step / WARP_N_STEPS;
+            const uint32_t n = step % WARP_N_STEPS;
             wmma(output_[HalfM][HalfN][m][n], fragment_a_[HalfM][k][m], fragment_b_[HalfN][k][n], output_[HalfM][HalfN][m][n]);
         }
     }
