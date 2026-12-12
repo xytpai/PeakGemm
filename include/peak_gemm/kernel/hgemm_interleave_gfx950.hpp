@@ -42,6 +42,9 @@ public:
         BLOCK_THREADS = BLOCK_M_WARPS * BLOCK_N_WARPS * WARP_SIZE,
         NUM_A_LOADS = HALF_BLOCK_M * BLOCK_K / BLOCK_THREADS / VEC_SIZE,
         NUM_B_LOADS = HALF_BLOCK_N * BLOCK_K / BLOCK_THREADS / VEC_SIZE,
+        NUM_A_FRAGMENTS = WARP_K_STEPS * WARP_M_STEPS,
+        NUM_B_FRAGMENTS = WARP_K_STEPS * WARP_N_STEPS,
+        NUM_MFMA = WARP_M_STEPS * WARP_N_STEPS * WARP_K_STEPS,
         DMA_BYTES = 16,
         BLOCK_DMA_STRIDE = BLOCK_THREADS * DMA_BYTES,
         LDS_BYTES = 2 * (BLOCK_M + BLOCK_N) * BLOCK_K * sizeof(scalar_t),
@@ -82,11 +85,12 @@ public:
     }
 
     PEAKGEMM_DEVICE_INLINE void copy_async_a(
-        uint32_t half_m, uint32_t k_buffer, BufferResource &resource, uint32_t source_begin, uint32_t k_size, const swizzle_t &swizzle) {
+        uint32_t half_m, uint32_t k_buffer, BufferResource &resource, uint32_t source_begin, uint32_t k_size, const swizzle_t &swizzle,
+        uint32_t begin = 0, uint32_t end = NUM_A_LOADS) {
         const uint32_t shared_offset = (k_buffer * 2 + half_m) * HALF_BLOCK_M * BLOCK_K;
         const uint32_t shared_wave = shared_a_address_ + shared_offset * sizeof(scalar_t);
 #pragma unroll
-        for (uint32_t i = 0; i < NUM_A_LOADS; ++i) {
+        for (uint32_t i = begin; i < end; ++i) {
             const uint32_t global_thread = BLOCK_THREADS * i + thread_;
             const uint32_t swizzled_offset = swizzle(global_thread * VEC_SIZE);
             const uint32_t physical_row = swizzled_offset / BLOCK_K;
@@ -99,11 +103,12 @@ public:
     }
 
     PEAKGEMM_DEVICE_INLINE void copy_async_b(
-        uint32_t half_n, uint32_t k_buffer, BufferResource &resource, uint32_t source_begin, uint32_t k_size, const swizzle_t &swizzle) {
+        uint32_t half_n, uint32_t k_buffer, BufferResource &resource, uint32_t source_begin, uint32_t k_size, const swizzle_t &swizzle,
+        uint32_t begin = 0, uint32_t end = NUM_B_LOADS) {
         const uint32_t shared_offset = (k_buffer * 2 + half_n) * HALF_BLOCK_N * BLOCK_K;
         const uint32_t shared_wave = shared_b_address_ + shared_offset * sizeof(scalar_t);
 #pragma unroll
-        for (uint32_t i = 0; i < NUM_B_LOADS; ++i) {
+        for (uint32_t i = begin; i < end; ++i) {
             const uint32_t global_thread = BLOCK_THREADS * i + thread_;
             const uint32_t swizzled_offset = swizzle(global_thread * VEC_SIZE);
             const uint32_t physical_row = swizzled_offset / BLOCK_K;
@@ -116,45 +121,40 @@ public:
     }
 
     template <uint32_t Buffer>
-    PEAKGEMM_DEVICE_INLINE void load_matrix_a(scalar_t *shared, const swizzle_t &swizzle) {
+    PEAKGEMM_DEVICE_INLINE void load_matrix_a(
+        scalar_t *shared, const swizzle_t &swizzle, uint32_t begin = 0, uint32_t end = NUM_A_FRAGMENTS) {
         wmma_t wmma;
         wmma.init(thread_ & WARP_MASK);
         const uint32_t warp_m = warp_ / BLOCK_N_WARPS * WARP_M;
 #pragma unroll
-        for (uint32_t m = 0; m < WARP_M_STEPS; ++m) {
-#pragma unroll
-            for (uint32_t k = 0; k < WARP_K_STEPS; ++k) {
-                wmma.load_matrix_a(fragment_a_[Buffer][k][m], shared, warp_m + m * WARP_ATOM_M, k * WARP_ATOM_K, BLOCK_K, swizzle);
-            }
+        for (uint32_t i = begin; i < end; ++i) {
+            const uint32_t m = i % WARP_M_STEPS, k = i / WARP_M_STEPS;
+            wmma.load_matrix_a(fragment_a_[Buffer][k][m], shared, warp_m + m * WARP_ATOM_M, k * WARP_ATOM_K, BLOCK_K, swizzle);
         }
     }
 
     template <uint32_t Buffer>
-    PEAKGEMM_DEVICE_INLINE void load_matrix_b(scalar_t *shared, const swizzle_t &swizzle) {
+    PEAKGEMM_DEVICE_INLINE void load_matrix_b(
+        scalar_t *shared, const swizzle_t &swizzle, uint32_t begin = 0, uint32_t end = NUM_B_FRAGMENTS) {
         wmma_t wmma;
         wmma.init(thread_ & WARP_MASK);
         const uint32_t warp_n = warp_ % BLOCK_N_WARPS * WARP_N;
 #pragma unroll
-        for (uint32_t n = 0; n < WARP_N_STEPS; ++n) {
-#pragma unroll
-            for (uint32_t k = 0; k < WARP_K_STEPS; ++k) {
-                wmma.load_matrix_b(fragment_b_[Buffer][k][n], shared, warp_n + n * WARP_ATOM_N, k * WARP_ATOM_K, BLOCK_K, swizzle);
-            }
+        for (uint32_t i = begin; i < end; ++i) {
+            const uint32_t n = i % WARP_N_STEPS, k = i / WARP_N_STEPS;
+            wmma.load_matrix_b(fragment_b_[Buffer][k][n], shared, warp_n + n * WARP_ATOM_N, k * WARP_ATOM_K, BLOCK_K, swizzle);
         }
     }
 
     template <uint32_t HalfM, uint32_t HalfN>
-    PEAKGEMM_DEVICE_INLINE void consume() {
+    PEAKGEMM_DEVICE_INLINE void consume(uint32_t begin = 0, uint32_t end = NUM_MFMA) {
         const wmma_t wmma;
 #pragma unroll
-        for (uint32_t m = 0; m < WARP_M_STEPS; ++m) {
-#pragma unroll
-            for (uint32_t n = 0; n < WARP_N_STEPS; ++n) {
-#pragma unroll
-                for (uint32_t k = 0; k < WARP_K_STEPS; ++k) {
-                    wmma(output_[HalfM][HalfN][m][n], fragment_a_[HalfM][k][m], fragment_b_[HalfN][k][n], output_[HalfM][HalfN][m][n]);
-                }
-            }
+        for (uint32_t i = begin; i < end; ++i) {
+            const uint32_t step = i / WARP_K_STEPS, k = i % WARP_K_STEPS;
+            const uint32_t m = HalfM == 0 ? step % WARP_M_STEPS : step / WARP_N_STEPS;
+            const uint32_t n = HalfM == 0 ? step / WARP_M_STEPS : step % WARP_N_STEPS;
+            wmma(output_[HalfM][HalfN][m][n], fragment_a_[HalfM][k][m], fragment_b_[HalfN][k][n], output_[HalfM][HalfN][m][n]);
         }
     }
 
@@ -213,101 +213,196 @@ hgemm_interleave_kernel(
     auto a_resource = make_buffer_resource(a);
     auto b_resource = make_buffer_resource(b);
 
-#define INTERLEAVE_LDG_A(M, K, FETCH) \
-    block_tile.copy_async_a(M, K, a_resource, a_begin + (M) * BlockTile::WARP_M * k_size + ((FETCH) + (K)) * BLOCK_K, k_size, swizzle)
-#define INTERLEAVE_LDG_B(N, K, FETCH) \
-    block_tile.copy_async_b(N, K, b_resource, b_begin + (N) * BlockTile::WARP_N * k_size + ((FETCH) + (K)) * BLOCK_K, k_size, swizzle)
-#define INTERLEAVE_LDMAT_A(M, K)                                              \
-    {                                                                         \
-        block_tile.template load_matrix_a<M>(&shared.a[K][M][0][0], swizzle); \
-        schedule_barrier();                                                   \
-    }
-#define INTERLEAVE_LDMAT_B(N, K)                                              \
-    {                                                                         \
-        block_tile.template load_matrix_b<N>(&shared.b[K][N][0][0], swizzle); \
-        schedule_barrier();                                                   \
-    }
-#define INTERLEAVE_CONSUME(M, N) block_tile.template consume<M, N>()
+#define INTERLEAVE_LDG_A(M, K, FETCH, BEGIN, END) \
+    block_tile.copy_async_a(M, K, a_resource, a_begin + (M) * BlockTile::WARP_M * k_size + ((FETCH) + (K)) * BLOCK_K, k_size, swizzle, BEGIN, END)
+#define INTERLEAVE_LDG_B(N, K, FETCH, BEGIN, END) \
+    block_tile.copy_async_b(N, K, b_resource, b_begin + (N) * BlockTile::WARP_N * k_size + ((FETCH) + (K)) * BLOCK_K, k_size, swizzle, BEGIN, END)
+// Each range call below emits one MFMA or one 128-bit LDS read. These hints
+// preserve their interleaving; runtime waits/barriers below still provide synchronization.
+#define INTERLEAVE_LDMAT_A(M, K, BEGIN, END)                                      \
+    do {                                                                         \
+        block_tile.template load_matrix_a<M>(&shared.a[K][M][0][0], swizzle, BEGIN, END); \
+        __builtin_amdgcn_sched_group_barrier(0x100, 1, 0); /* DS read */           \
+    } while (false)
+#define INTERLEAVE_LDMAT_B(N, K, BEGIN, END)                                      \
+    do {                                                                         \
+        block_tile.template load_matrix_b<N>(&shared.b[K][N][0][0], swizzle, BEGIN, END); \
+        __builtin_amdgcn_sched_group_barrier(0x100, 1, 0); /* DS read */           \
+    } while (false)
+#define INTERLEAVE_CONSUME(M, N, BEGIN, END)                                      \
+    do {                                                                         \
+        block_tile.template consume<M, N>(BEGIN, END);                            \
+        __builtin_amdgcn_sched_group_barrier(0x8, 1, 0); /* MFMA */                \
+    } while (false)
 
-    // The LDMAT fence bounds fragment lifetimes; it is not a runtime wait.
-    // Seven halves: A11 is deliberately issued at the start of each pair.
-    // All waves execute the same barriers; no odd/even-wave phase offset.
-    INTERLEAVE_LDG_B(0, 0, 0);
-    INTERLEAVE_LDG_A(0, 0, 0);
-    INTERLEAVE_LDG_B(1, 0, 0);
-    INTERLEAVE_LDG_A(1, 0, 0);
+    constexpr uint32_t A_LOADS = BlockTile::NUM_A_LOADS, B_LOADS = BlockTile::NUM_B_LOADS;
+    constexpr uint32_t A_FRAGS = BlockTile::NUM_A_FRAGMENTS, B_FRAGS = BlockTile::NUM_B_FRAGMENTS;
+    constexpr uint32_t MMA = BlockTile::NUM_MFMA;
+    INTERLEAVE_LDG_B(0, 0, 0, 0, B_LOADS);
+    INTERLEAVE_LDG_A(0, 0, 0, 0, A_LOADS);
+    INTERLEAVE_LDG_B(1, 0, 0, 0, B_LOADS);
+    INTERLEAVE_LDG_A(1, 0, 0, 0, A_LOADS);
     schedule_barrier();
-    INTERLEAVE_LDG_B(0, 1, 0);
-    INTERLEAVE_LDG_A(0, 1, 0);
-    INTERLEAVE_LDG_B(1, 1, 0);
-    interleave_wait<BlockTile::NUM_B_LOADS, true>();
-    INTERLEAVE_LDMAT_B(0, 0);
-    INTERLEAVE_LDMAT_A(0, 0);
+    INTERLEAVE_LDG_B(0, 1, 0, 0, B_LOADS);
+    INTERLEAVE_LDG_A(0, 1, 0, 0, A_LOADS);
+    INTERLEAVE_LDG_B(1, 1, 0, 0, B_LOADS);
+    interleave_wait<B_LOADS, true>();
+#pragma unroll
+    for(uint32_t i=0; i<(A_FRAGS>B_FRAGS?A_FRAGS:B_FRAGS); ++i) {
+        if(i<B_FRAGS) INTERLEAVE_LDMAT_B(0,0,i,i+1);
+        if(i<A_FRAGS) INTERLEAVE_LDMAT_A(0,0,i,i+1);
+    }
+    schedule_barrier();
 
     for (; a_begin < a_end - 2 * BLOCK_K; a_begin += 2 * BLOCK_K, b_begin += 2 * BLOCK_K) {
-        // Slot 0: C00 -> C01 -> C10 -> C11.
         interleave_wait<>();
-        INTERLEAVE_LDG_A(1, 1, 0);
-        INTERLEAVE_CONSUME(0, 0);
-        INTERLEAVE_LDMAT_B(1, 0);
-        interleave_wait<BlockTile::NUM_A_LOADS + BlockTile::NUM_B_LOADS, true>();
-        INTERLEAVE_LDG_B(0, 0, 2);
-        INTERLEAVE_CONSUME(0, 1);
-        INTERLEAVE_LDMAT_A(1, 0);
+        INTERLEAVE_LDG_A(1,1,0,0,A_LOADS);
+        schedule_barrier();
+        // Slot 0: C00.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(0,0,i,i+1);
+            if(i<B_FRAGS) INTERLEAVE_LDMAT_B(1,0,i,i+1);
+            if(i==MMA/2-1) interleave_wait<A_LOADS+B_LOADS,true>();
+            constexpr uint32_t first=MMA/2, loads=B_LOADS;
+            constexpr uint32_t spacing=MMA-first>=2*loads?2:1;
+            if(i>=first && i<first+spacing*loads && (i-first)%spacing==0)
+                INTERLEAVE_LDG_B(0,0,2,(i-first)/spacing,(i-first)/spacing+1);
+        }
         interleave_wait<>();
-        INTERLEAVE_LDG_A(0, 0, 2);
-        INTERLEAVE_CONSUME(1, 0);
-        INTERLEAVE_LDMAT_A(0, 1);
-        INTERLEAVE_LDG_B(1, 0, 2);
-        interleave_wait<BlockTile::NUM_A_LOADS + 2 * BlockTile::NUM_B_LOADS, true>();
-        INTERLEAVE_CONSUME(1, 1);
-        INTERLEAVE_LDMAT_B(0, 1);
-        INTERLEAVE_LDG_A(1, 0, 2);
-        // Slot 1. Its final C11 also prefetches A00/B00 for the next pair.
+        // Slot 0: C01.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(0,1,i,i+1);
+            if(i<A_FRAGS) INTERLEAVE_LDMAT_A(1,0,i,i+1);
+            constexpr uint32_t first=MMA/4, loads=A_LOADS;
+            constexpr uint32_t spacing=MMA-first>=2*loads?2:1;
+            if(i>=first && i<first+spacing*loads && (i-first)%spacing==0)
+                INTERLEAVE_LDG_A(0,0,2,(i-first)/spacing,(i-first)/spacing+1);
+        }
         interleave_wait<>();
-        INTERLEAVE_CONSUME(0, 0);
-        INTERLEAVE_LDMAT_B(1, 1);
-        interleave_wait<63, true>();
-        INTERLEAVE_LDG_B(0, 1, 2);
-        INTERLEAVE_CONSUME(0, 1);
-        INTERLEAVE_LDMAT_A(1, 1);
+        // Slot 0: C10.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(1,0,i,i+1);
+            if(i<A_FRAGS) INTERLEAVE_LDMAT_A(0,1,i,i+1);
+            constexpr uint32_t first=MMA/4, loads=B_LOADS;
+            constexpr uint32_t spacing=MMA-first>=2*loads?2:1;
+            if(i>=first && i<first+spacing*loads && (i-first)%spacing==0)
+                INTERLEAVE_LDG_B(1,0,2,(i-first)/spacing,(i-first)/spacing+1);
+            if(i==MMA-1) interleave_wait<A_LOADS+2*B_LOADS,true>();
+        }
+        // Slot 0: C11.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(1,1,i,i+1);
+            if(i<B_FRAGS) INTERLEAVE_LDMAT_B(0,1,i,i+1);
+            constexpr uint32_t first=0, loads=A_LOADS;
+            constexpr uint32_t spacing=MMA-first>=2*loads?2:1;
+            if(i>=first && i<first+spacing*loads && (i-first)%spacing==0)
+                INTERLEAVE_LDG_A(1,0,2,(i-first)/spacing,(i-first)/spacing+1);
+        }
         interleave_wait<>();
-        INTERLEAVE_LDG_A(0, 1, 2);
-        INTERLEAVE_CONSUME(1, 0);
-        INTERLEAVE_LDG_B(1, 1, 2);
-        interleave_wait<BlockTile::NUM_A_LOADS + 2 * BlockTile::NUM_B_LOADS, true>();
-        INTERLEAVE_CONSUME(1, 1);
-        INTERLEAVE_LDMAT_B(0, 0);
-        INTERLEAVE_LDMAT_A(0, 0);
+        // Slot 1: C00.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(0,0,i,i+1);
+            if(i<B_FRAGS) INTERLEAVE_LDMAT_B(1,1,i,i+1);
+            if(i==MMA/2-1) interleave_wait<63,true>();
+            constexpr uint32_t first=MMA/2, loads=B_LOADS;
+            constexpr uint32_t spacing=MMA-first>=2*loads?2:1;
+            if(i>=first && i<first+spacing*loads && (i-first)%spacing==0)
+                INTERLEAVE_LDG_B(0,1,2,(i-first)/spacing,(i-first)/spacing+1);
+        }
+        interleave_wait<>();
+        // Slot 1: C01.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(0,1,i,i+1);
+            if(i<A_FRAGS) INTERLEAVE_LDMAT_A(1,1,i,i+1);
+            constexpr uint32_t first=MMA/4, loads=A_LOADS;
+            constexpr uint32_t spacing=MMA-first>=2*loads?2:1;
+            if(i>=first && i<first+spacing*loads && (i-first)%spacing==0)
+                INTERLEAVE_LDG_A(0,1,2,(i-first)/spacing,(i-first)/spacing+1);
+        }
+        interleave_wait<>();
+        // Slot 1: C10.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(1,0,i,i+1);
+            constexpr uint32_t first=MMA/4, loads=B_LOADS;
+            constexpr uint32_t spacing=MMA-first>=2*loads?2:1;
+            if(i>=first && i<first+spacing*loads && (i-first)%spacing==0)
+                INTERLEAVE_LDG_B(1,1,2,(i-first)/spacing,(i-first)/spacing+1);
+            if(i==MMA-1) interleave_wait<A_LOADS+2*B_LOADS,true>();
+        }
+        // Slot 1: C11.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(1,1,i,i+1);
+            if(i<B_FRAGS) INTERLEAVE_LDMAT_B(0,0,i,i+1);
+            if(i>=B_FRAGS && i<A_FRAGS+B_FRAGS) INTERLEAVE_LDMAT_A(0,0,i-B_FRAGS,i-B_FRAGS+1);
+        }
     }
-
-    // Final pair: same traversal, no DMA for a future pair.
-    interleave_wait<>();
-    INTERLEAVE_LDG_A(1, 1, 0);
-    INTERLEAVE_CONSUME(0, 0);
-    INTERLEAVE_LDMAT_B(1, 0);
-    interleave_wait<BlockTile::NUM_A_LOADS + BlockTile::NUM_B_LOADS, true>();
-    INTERLEAVE_CONSUME(0, 1);
-    INTERLEAVE_LDMAT_A(1, 0);
-    interleave_wait<>();
-    INTERLEAVE_CONSUME(1, 0);
-    INTERLEAVE_LDMAT_A(0, 1);
-    interleave_wait<0, true>();
-    INTERLEAVE_CONSUME(1, 1);
-    INTERLEAVE_LDMAT_B(0, 1);
-    interleave_wait<>();
-    INTERLEAVE_CONSUME(0, 0);
-    INTERLEAVE_LDMAT_B(1, 1);
-    interleave_wait<63, true>();
-    INTERLEAVE_CONSUME(0, 1);
-    INTERLEAVE_LDMAT_A(1, 1);
-    interleave_wait<>();
-    INTERLEAVE_CONSUME(1, 0);
-    interleave_wait<0, true>();
-    INTERLEAVE_CONSUME(1, 1);
+        interleave_wait<>();
+        INTERLEAVE_LDG_A(1,1,0,0,A_LOADS);
+        schedule_barrier();
+        // Slot 0: C00.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(0,0,i,i+1);
+            if(i<B_FRAGS) INTERLEAVE_LDMAT_B(1,0,i,i+1);
+            if(i==MMA/2-1) interleave_wait<A_LOADS+B_LOADS,true>();
+        }
+        interleave_wait<>();
+        // Slot 0: C01.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(0,1,i,i+1);
+            if(i<A_FRAGS) INTERLEAVE_LDMAT_A(1,0,i,i+1);
+        }
+        interleave_wait<>();
+        // Slot 0: C10.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(1,0,i,i+1);
+            if(i<A_FRAGS) INTERLEAVE_LDMAT_A(0,1,i,i+1);
+            if(i==MMA-1) interleave_wait<0,true>();
+        }
+        // Slot 0: C11.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(1,1,i,i+1);
+            if(i<B_FRAGS) INTERLEAVE_LDMAT_B(0,1,i,i+1);
+        }
+        interleave_wait<>();
+        // Slot 1: C00.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(0,0,i,i+1);
+            if(i<B_FRAGS) INTERLEAVE_LDMAT_B(1,1,i,i+1);
+            if(i==MMA/2-1) interleave_wait<63,true>();
+        }
+        interleave_wait<>();
+        // Slot 1: C01.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(0,1,i,i+1);
+            if(i<A_FRAGS) INTERLEAVE_LDMAT_A(1,1,i,i+1);
+        }
+        interleave_wait<>();
+        // Slot 1: C10.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(1,0,i,i+1);
+            if(i==MMA-1) interleave_wait<0,true>();
+        }
+        // Slot 1: C11.
+#pragma unroll
+        for (uint32_t i=0;i<MMA;++i) {
+            INTERLEAVE_CONSUME(1,1,i,i+1);
+        }
     interleave_wait<0>();
-    // The compiler-visible WMMA backend handles the final accumulator hazards.
-    schedule_barrier();
     block_tile.template store_matrix<0, 0>(c, block_m_idx, block_n_idx, n_size);
     block_tile.template store_matrix<0, 1>(c, block_m_idx, block_n_idx, n_size);
     block_tile.template store_matrix<1, 0>(c, block_m_idx, block_n_idx, n_size);
