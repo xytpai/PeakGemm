@@ -36,7 +36,7 @@ PEAKGEMM_DEVICE PEAKGEMM_FORCEINLINE floatx4_t mfma_f32_16x16x32_bf16_agpr(
     return accumulator;
 }
 
-template <typename Scalar, typename Accumulator, bool UseAgpr = false>
+template <typename Scalar, typename Accumulator, bool UseAgpr = false, bool CompilerScheduled = false>
 struct MfmaM16N16K32 {
     static constexpr uint32_t m = 16, n = 16, k = 32;
     enum : uint32_t { M = m,
@@ -60,7 +60,7 @@ struct MfmaM16N16K32 {
         auto *b = reinterpret_cast<uint32_t *>(const_cast<FragmentBT *>(&rhs));
         const auto *c = reinterpret_cast<const Accumulator *>(&accumulator);
         if constexpr (std::is_same_v<Scalar, __half>) {
-            if constexpr (UseAgpr) {
+            if constexpr (UseAgpr && !CompilerScheduled) {
                 mfma_f32_16x16x32_f16_agpr(
                     *reinterpret_cast<fp16x8_t *>(a),
                     *reinterpret_cast<fp16x8_t *>(b),
@@ -73,7 +73,7 @@ struct MfmaM16N16K32 {
                         *reinterpret_cast<const fp16x8_t *>(b),
                         *reinterpret_cast<const floatx4_t *>(c), 0, 0, 0);
             }
-        } else if constexpr (UseAgpr) {
+        } else if constexpr (UseAgpr && !CompilerScheduled) {
             mfma_f32_16x16x32_bf16_agpr(
                 *reinterpret_cast<bf16x8_t *>(a),
                 *reinterpret_cast<bf16x8_t *>(b),
@@ -85,6 +85,12 @@ struct MfmaM16N16K32 {
                     *reinterpret_cast<const bf16x8_t *>(a),
                     *reinterpret_cast<const bf16x8_t *>(b),
                     *reinterpret_cast<const floatx4_t *>(c), 0, 0, 0);
+        }
+        if constexpr (UseAgpr && CompilerScheduled) {
+            // Keep MFMA visible to LLVM's dependency/hazard handling while
+            // requesting AGPR allocation. The empty constraint emits no code.
+            const auto value = *reinterpret_cast<const floatx4_t *>(&destination);
+            asm volatile("" ::"a"(value));
         }
     }
 
@@ -135,7 +141,7 @@ private:
     uint32_t lane_ = 0;
 };
 
-template <typename Scalar, typename Accumulator, bool UseAgpr = false>
-using WmmaDefault = MfmaM16N16K32<Scalar, Accumulator, UseAgpr>;
+template <typename Scalar, typename Accumulator, bool UseAgpr = false, bool CompilerScheduled = false>
+using WmmaDefault = MfmaM16N16K32<Scalar, Accumulator, UseAgpr, CompilerScheduled>;
 
 } // namespace peak_gemm::backend
