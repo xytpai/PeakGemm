@@ -6,12 +6,19 @@
 
 namespace peak_gemm::kernel {
 
-// NT GEMM, two LDS slots, four adjacent quadrants per wave, no wave phases.
-// The block-tile operations follow HTI; the explicit pipeline is in the kernel.
-template <uint32_t PendingLoads = 63, bool Barrier = false>
+// gfx950 counter thresholds: max means no explicit wait for that counter.
+// interleave_wait<8>()             : vmcnt(8) only
+// interleave_wait<63, 0>()         : lgkmcnt(0) only
+// interleave_wait<8, 0, true>()     : both counters, then CTA barrier
+// Scheduling fences delimit the compiler region; they do not synchronize waves.
+template <uint32_t Vmcnt = 63, uint32_t Lgkmcnt = 15, bool Barrier = false>
 PEAKGEMM_DEVICE_INLINE void interleave_wait() {
+    static_assert(Vmcnt <= 63, "gfx950 vmcnt must be in [0, 63]");
+    static_assert(Lgkmcnt <= 15, "gfx950 lgkmcnt must be in [0, 15]");
+    // VM[3:0] -> [3:0], VM[5:4] -> [15:14], LGKM -> [11:8]; EXP stays at max.
+    constexpr uint32_t waitcnt = (Vmcnt & 0xf) | ((Vmcnt & 0x30) << 10) | (Lgkmcnt << 8) | 0x70;
     schedule_barrier();
-    __builtin_amdgcn_s_waitcnt((PendingLoads & 15) | 0x70 | ((PendingLoads & 48) << 10));
+    __builtin_amdgcn_s_waitcnt(waitcnt);
     if constexpr (Barrier) __builtin_amdgcn_s_barrier();
     schedule_barrier();
 }
@@ -26,6 +33,8 @@ PEAKGEMM_DEVICE_INLINE int interleave_copy_index(uint32_t step) {
     return -1;
 }
 
+// NT GEMM, two LDS slots, four adjacent quadrants per wave, no wave phases.
+// The block-tile operations follow HTI; the explicit pipeline is in the kernel.
 template <typename scalar_t, typename wmma_t, typename swizzle_t, uint32_t BLOCK_K, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_M_WARPS,
           uint32_t BLOCK_N_WARPS>
 class HgemmBlockTileInterleave {
@@ -252,7 +261,7 @@ hgemm_interleave_kernel(
     INTERLEAVE_LDG_B(0, 1, 0);
     INTERLEAVE_LDG_A(0, 1, 0);
     INTERLEAVE_LDG_B(1, 1, 0);
-    interleave_wait<B_LOADS, true>();
+    interleave_wait<B_LOADS, 0, true>();
 #pragma unroll
     for (uint32_t i = 0; i < (A_FRAGS > B_FRAGS ? A_FRAGS : B_FRAGS); ++i) {
         if (i < B_FRAGS) INTERLEAVE_LDMAT_B(0, 0, i);
@@ -261,7 +270,7 @@ hgemm_interleave_kernel(
     schedule_barrier();
 
     for (; a_begin < a_end - 2 * BLOCK_K; a_begin += 2 * BLOCK_K, b_begin += 2 * BLOCK_K) {
-        interleave_wait<>();
+        interleave_wait<63, 0>();
         INTERLEAVE_LDG_A(1, 1, 0);
         schedule_barrier();
         // Slot 0: C00.
@@ -269,11 +278,11 @@ hgemm_interleave_kernel(
         for (uint32_t i = 0; i < MMA; ++i) {
             INTERLEAVE_CONSUME(0, 0, i);
             if (i < B_FRAGS) INTERLEAVE_LDMAT_B(1, 0, i);
-            if (i == MMA / 2 - 1) interleave_wait<A_LOADS + B_LOADS, true>();
+            if (i == MMA / 2 - 1) interleave_wait<A_LOADS + B_LOADS, 0, true>();
             if (int load = interleave_copy_index<MMA / 2, B_LOADS, MMA>(i); load >= 0)
                 INTERLEAVE_LDG_B_ONE(0, 0, 2, load);
         }
-        interleave_wait<>();
+        interleave_wait<63, 0>();
         // Slot 0: C01.
 #pragma unroll
         for (uint32_t i = 0; i < MMA; ++i) {
@@ -282,7 +291,7 @@ hgemm_interleave_kernel(
             if (int load = interleave_copy_index<MMA / 4, A_LOADS, MMA>(i); load >= 0)
                 INTERLEAVE_LDG_A_ONE(0, 0, 2, load);
         }
-        interleave_wait<>();
+        interleave_wait<63, 0>();
         // Slot 0: C10.
 #pragma unroll
         for (uint32_t i = 0; i < MMA; ++i) {
@@ -290,7 +299,7 @@ hgemm_interleave_kernel(
             if (i < A_FRAGS) INTERLEAVE_LDMAT_A(0, 1, i);
             if (int load = interleave_copy_index<MMA / 4, B_LOADS, MMA>(i); load >= 0)
                 INTERLEAVE_LDG_B_ONE(1, 0, 2, load);
-            if (i == MMA - 1) interleave_wait<A_LOADS + 2 * B_LOADS, true>();
+            if (i == MMA - 1) interleave_wait<A_LOADS + 2 * B_LOADS, 0, true>();
         }
         // Slot 0: C11.
 #pragma unroll
@@ -300,17 +309,17 @@ hgemm_interleave_kernel(
             if (int load = interleave_copy_index<0, A_LOADS, MMA>(i); load >= 0)
                 INTERLEAVE_LDG_A_ONE(1, 0, 2, load);
         }
-        interleave_wait<>();
+        interleave_wait<63, 0>();
         // Slot 1: C00.
 #pragma unroll
         for (uint32_t i = 0; i < MMA; ++i) {
             INTERLEAVE_CONSUME(0, 0, i);
             if (i < B_FRAGS) INTERLEAVE_LDMAT_B(1, 1, i);
-            if (i == MMA / 2 - 1) interleave_wait<63, true>();
+            if (i == MMA / 2 - 1) interleave_wait<63, 0, true>();
             if (int load = interleave_copy_index<MMA / 2, B_LOADS, MMA>(i); load >= 0)
                 INTERLEAVE_LDG_B_ONE(0, 1, 2, load);
         }
-        interleave_wait<>();
+        interleave_wait<63, 0>();
         // Slot 1: C01.
 #pragma unroll
         for (uint32_t i = 0; i < MMA; ++i) {
@@ -319,14 +328,14 @@ hgemm_interleave_kernel(
             if (int load = interleave_copy_index<MMA / 4, A_LOADS, MMA>(i); load >= 0)
                 INTERLEAVE_LDG_A_ONE(0, 1, 2, load);
         }
-        interleave_wait<>();
+        interleave_wait<63, 0>();
         // Slot 1: C10.
 #pragma unroll
         for (uint32_t i = 0; i < MMA; ++i) {
             INTERLEAVE_CONSUME(1, 0, i);
             if (int load = interleave_copy_index<MMA / 4, B_LOADS, MMA>(i); load >= 0)
                 INTERLEAVE_LDG_B_ONE(1, 1, 2, load);
-            if (i == MMA - 1) interleave_wait<A_LOADS + 2 * B_LOADS, true>();
+            if (i == MMA - 1) interleave_wait<A_LOADS + 2 * B_LOADS, 0, true>();
         }
         // Slot 1: C11.
 #pragma unroll
@@ -338,7 +347,7 @@ hgemm_interleave_kernel(
     }
 
     // Final K pair: keep the same compute/LDS ordering, but issue no next-pair DMA.
-    interleave_wait<>();
+    interleave_wait<63, 0>();
     INTERLEAVE_LDG_A(1, 1, 0);
     schedule_barrier();
     // Slot 0: C00.
@@ -346,22 +355,22 @@ hgemm_interleave_kernel(
     for (uint32_t i = 0; i < MMA; ++i) {
         INTERLEAVE_CONSUME(0, 0, i);
         if (i < B_FRAGS) INTERLEAVE_LDMAT_B(1, 0, i);
-        if (i == MMA / 2 - 1) interleave_wait<A_LOADS + B_LOADS, true>();
+        if (i == MMA / 2 - 1) interleave_wait<A_LOADS + B_LOADS, 0, true>();
     }
-    interleave_wait<>();
+    interleave_wait<63, 0>();
     // Slot 0: C01.
 #pragma unroll
     for (uint32_t i = 0; i < MMA; ++i) {
         INTERLEAVE_CONSUME(0, 1, i);
         if (i < A_FRAGS) INTERLEAVE_LDMAT_A(1, 0, i);
     }
-    interleave_wait<>();
+    interleave_wait<63, 0>();
     // Slot 0: C10.
 #pragma unroll
     for (uint32_t i = 0; i < MMA; ++i) {
         INTERLEAVE_CONSUME(1, 0, i);
         if (i < A_FRAGS) INTERLEAVE_LDMAT_A(0, 1, i);
-        if (i == MMA - 1) interleave_wait<0, true>();
+        if (i == MMA - 1) interleave_wait<0, 0, true>();
     }
     // Slot 0: C11.
 #pragma unroll
@@ -369,34 +378,34 @@ hgemm_interleave_kernel(
         INTERLEAVE_CONSUME(1, 1, i);
         if (i < B_FRAGS) INTERLEAVE_LDMAT_B(0, 1, i);
     }
-    interleave_wait<>();
+    interleave_wait<63, 0>();
     // Slot 1: C00.
 #pragma unroll
     for (uint32_t i = 0; i < MMA; ++i) {
         INTERLEAVE_CONSUME(0, 0, i);
         if (i < B_FRAGS) INTERLEAVE_LDMAT_B(1, 1, i);
-        if (i == MMA / 2 - 1) interleave_wait<63, true>();
+        if (i == MMA / 2 - 1) interleave_wait<63, 0, true>();
     }
-    interleave_wait<>();
+    interleave_wait<63, 0>();
     // Slot 1: C01.
 #pragma unroll
     for (uint32_t i = 0; i < MMA; ++i) {
         INTERLEAVE_CONSUME(0, 1, i);
         if (i < A_FRAGS) INTERLEAVE_LDMAT_A(1, 1, i);
     }
-    interleave_wait<>();
+    interleave_wait<63, 0>();
     // Slot 1: C10.
 #pragma unroll
     for (uint32_t i = 0; i < MMA; ++i) {
         INTERLEAVE_CONSUME(1, 0, i);
-        if (i == MMA - 1) interleave_wait<0, true>();
+        if (i == MMA - 1) interleave_wait<0, 0, true>();
     }
     // Slot 1: C11.
 #pragma unroll
     for (uint32_t i = 0; i < MMA; ++i) {
         INTERLEAVE_CONSUME(1, 1, i);
     }
-    interleave_wait<0>();
+    interleave_wait<0, 0>();
     block_tile.template store_matrix<0, 0>(c, block_m_idx, block_n_idx, n_size);
     block_tile.template store_matrix<0, 1>(c, block_m_idx, block_n_idx, n_size);
     block_tile.template store_matrix<1, 0>(c, block_m_idx, block_n_idx, n_size);
