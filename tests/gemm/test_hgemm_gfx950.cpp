@@ -8,6 +8,7 @@
 #include "peak_gemm/backend/arch_gfx950.hpp"
 #include "peak_gemm/kernel/hgemm_gfx950.hpp"
 #include "peak_gemm/kernel/hgemm_hti_gfx950.hpp"
+#include "peak_gemm/kernel/hgemm_interleave_gfx950.hpp"
 
 using peak_gemm::Data;
 namespace bench = peak_gemm::bench;
@@ -39,7 +40,7 @@ struct HgemmGfx950Launch {
                 kernel::hgemm_template<scalar_t, 256, 256, 64, 4, 4, 2, 0, false, false>(
                     a, b, c, m, n, k, 1, semaphore.data(), signal.data(), bias);
             } else {
-                kernel::hgemm_hti_template<scalar_t, 256, 256, 64, 2, 4, 0, false>(a, b, c, m, n, k, bias);
+                kernel::hgemm_interleave_gpu(a, b, c, m, n, k);
             }
         } else {
             if (k % 128 != 0) {
@@ -51,6 +52,28 @@ struct HgemmGfx950Launch {
         }
     }
 };
+
+// Exercise compile-time tile parameters using the existing no-bias test path.
+template <int BM, int BN, int BK, int WM, int WN>
+struct InterleaveTileLaunch {
+    template <typename T>
+    void operator()(const T *a, const T *b, T *c, uint32_t m, uint32_t n,
+                    uint32_t k, const T *) const {
+        kernel::hgemm_interleave_gpu<T, BM, BN, BK, WM, WN>(a, b, c, m, n, k);
+    }
+};
+
+template <int BM, int BN, int BK, int WM, int WN>
+void test_interleave_tile() {
+    std::cout << "interleave tile " << BM << "x" << BN << "x" << BK
+              << ", waves " << WM << "x" << WN << "\n";
+    const std::vector<bench::GemmShape> shapes{
+        {BM, BN, 2 * BK}, {2 * BM, 3 * BN, 4 * BK}, {3 * BM, 2 * BN, 6 * BK}};
+    const InterleaveTileLaunch<BM, BN, BK, WM, WN> launch;
+    const bench::GpuNaiveGemmReference reference;
+    bench::run<__half>(shapes, launch, reference, false);
+    bench::run<__bfloat16>(shapes, launch, reference, false);
+}
 
 int main() {
     int device = 0;
@@ -71,6 +94,11 @@ int main() {
         {256, 256, 1024},
         {512, 256, 64},
         {512, 256, 128},
+        {512, 256, 256},
+        {512, 256, 384},
+        {512, 768, 640},
+        {768, 512, 768},
+        {1024, 768, 1152},
         {512, 512, 2048},
         {1024, 1024, 1024},
         {2048, 2048, 2048},
@@ -86,6 +114,12 @@ int main() {
     bench::run<__bfloat16>(mnks, launch, reference, true);
     bench::run<__half>(mnks, launch, reference, false);
     bench::run<__bfloat16>(mnks, launch, reference, false);
+    test_interleave_tile<128, 256, 64, 2, 2>();
+    test_interleave_tile<256, 128, 64, 2, 2>();
+    test_interleave_tile<128, 128, 32, 2, 2>();
+    test_interleave_tile<128, 128, 128, 2, 2>();
+    test_interleave_tile<256, 256, 64, 2, 4>();
+    test_interleave_tile<256, 256, 64, 4, 4>();
     std::cout << "ok\n";
     return 0;
 }
